@@ -1,0 +1,1135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Settings</title>
+<style>
+  :root {
+    --font: "Segoe UI Variable Text", system-ui, -apple-system, sans-serif;
+    --text: rgb(255 255 255 / 0.94);
+    --text-muted: rgb(255 255 255 / 0.78);
+    --accent: rgb(76 194 255 / 1);
+    --accent-text: rgb(0 0 0 / 0.92);
+    --hover: rgb(255 255 255 / 0.10);
+    --pressed: rgb(255 255 255 / 0.16);
+    --border: rgb(255 255 255 / 0.16);
+    --divider: rgb(255 255 255 / 0.12);
+    --danger: rgb(255 153 164 / 1);
+    --surface: rgb(28 28 32 / 0.56);
+    --surface-strong: rgb(28 28 32 / 0.78);
+    --input-bg: rgb(16 16 19 / 0.65);
+    --wash: rgb(0 0 0 / 0.56);
+    --scale: 1;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html { height: 100%; background: transparent; }
+
+  body {
+    height: 100%;
+    overflow-y: auto;
+    background: var(--wash);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: calc(13.5px * var(--scale));
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+  .shell {
+    max-width: 780px;
+    margin: 0 auto;
+    padding: 20px 24px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--divider);
+  }
+  section:last-child { border-bottom: 0; padding-bottom: 0; }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  h2 {
+    font-size: calc(15px * var(--scale));
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  }
+  .btn:hover:not(:disabled) { background: var(--pressed); }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+
+  .btn-primary {
+    background: var(--accent);
+    border-color: transparent;
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .btn-primary:hover:not(:disabled) { opacity: 0.9; background: var(--accent); }
+
+  .btn-danger {
+    color: var(--danger);
+    border-color: var(--border);
+  }
+  .btn-danger:hover:not(:disabled) { background: var(--pressed); }
+
+  .btn-sm { height: 28px; padding: 0 9px; font-size: calc(12.5px * var(--scale)); }
+  .btn-icon { width: 28px; height: 28px; padding: 0; }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .error-banner {
+    padding: 8px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--danger);
+    background: var(--surface-strong);
+    color: var(--danger);
+    font-size: calc(12.5px * var(--scale));
+  }
+
+  .status-line {
+    font-size: calc(12.5px * var(--scale));
+    color: var(--text-muted);
+  }
+
+  /* Preset chips */
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+    gap: 8px;
+  }
+
+  .preset-chip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text);
+    font: inherit;
+    font-size: calc(12.5px * var(--scale));
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .preset-chip:hover { background: var(--pressed); }
+  .preset-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .preset-chip .chip-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .preset-chip .chip-tag { font-size: calc(11px * var(--scale)); color: var(--text-muted); }
+
+  /* Configured apps list */
+  .app-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+
+  .app-item { border-bottom: 1px solid var(--divider); }
+  .app-item:last-child { border-bottom: 0; }
+
+  .app-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+  }
+
+  .app-ico {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: var(--hover);
+    display: grid;
+    place-items: center;
+    flex: none;
+    color: var(--text);
+  }
+
+  .app-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .app-title-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .app-name { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app-sub {
+    font-size: calc(12px * var(--scale));
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ram-tag {
+    font-size: calc(11px * var(--scale));
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text-muted);
+    flex: none;
+  }
+
+  .row-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+
+  .inline-box {
+    padding: 12px 14px 14px;
+    border-top: 1px solid var(--divider);
+    background: var(--surface-strong);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* Forms */
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .span-2 { grid-column: 1 / -1; }
+
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field label {
+    font-size: calc(12px * var(--scale));
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  input[type="text"],
+  input[type="url"],
+  input[type="number"] {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    width: 100%;
+    user-select: text;
+  }
+  input[type="text"]:focus,
+  input[type="url"]:focus,
+  input[type="number"]:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+    border-color: transparent;
+  }
+
+  .icon-picker {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .icon-opt {
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .icon-opt:hover { background: var(--pressed); }
+  .icon-opt[aria-pressed="true"] {
+    border-color: var(--accent);
+    background: var(--pressed);
+    color: var(--accent);
+  }
+
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: calc(13px * var(--scale));
+    color: var(--text);
+    cursor: pointer;
+  }
+  .check-label input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* Size presets & controls */
+  .size-presets {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+    gap: 8px;
+  }
+  .preset-size-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .preset-size-btn:hover { background: var(--pressed); }
+  .preset-size-btn[aria-pressed="true"] { border-color: var(--accent); background: var(--pressed); }
+  .preset-size-btn strong { font-size: calc(13px * var(--scale)); font-weight: 600; }
+  .preset-size-btn span { font-size: calc(12px * var(--scale)); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+  .size-inputs {
+    display: flex;
+    align-items: flex-end;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .size-inputs .field { width: 124px; }
+
+  /* Segmented control */
+  .seg-group { display: flex; flex-direction: column; gap: 6px; }
+  .seg-label { font-size: calc(13px * var(--scale)); font-weight: 500; color: var(--text); }
+  .segmented {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    gap: 2px;
+    width: fit-content;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .seg-btn {
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: calc(12.5px * var(--scale));
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn[aria-pressed="true"] {
+    background: var(--pressed);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  /* Switch rows */
+  .switch-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--divider);
+    cursor: pointer;
+  }
+  .switch-row:last-child { border-bottom: 0; }
+  .switch-row span { font-size: calc(13.5px * var(--scale)); color: var(--text); }
+
+  .switch {
+    position: relative;
+    width: 36px;
+    height: 20px;
+    appearance: none;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    cursor: pointer;
+    flex: none;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: left 120ms ease, background-color 120ms ease;
+  }
+  .switch:checked {
+    background: var(--accent);
+    border-color: transparent;
+  }
+  .switch:checked::after {
+    left: 18px;
+    background: var(--accent-text);
+  }
+  .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .hint { font-size: calc(12px * var(--scale)); color: var(--text-muted); }
+
+  .sub-head {
+    font-size: calc(12.5px * var(--scale));
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .divider { height: 1px; background: var(--divider); }
+
+  svg.ico { width: 16px; height: 16px; display: block; flex: none; }
+
+  @media (max-width: 500px) {
+    .shell { padding: 14px 14px 24px; }
+    .form-grid { grid-template-columns: 1fr; }
+    .app-row { flex-wrap: wrap; }
+    .row-actions { width: 100%; justify-content: flex-end; }
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <div id="error" class="error-banner" hidden role="alert"></div>
+
+  <section aria-labelledby="h-apps">
+    <div class="section-head">
+      <h2 id="h-apps">Apps</h2>
+      <div class="actions">
+        <button id="unload-btn" class="btn btn-sm" type="button">Unload inactive tabs</button>
+        <button id="toggle-add-btn" class="btn btn-primary btn-sm" type="button">+ Add app</button>
+      </div>
+    </div>
+
+    <div id="add-drawer" class="panel" hidden>
+      <div class="sub-head">Presets</div>
+      <div id="preset-grid" class="preset-grid"></div>
+      <div class="divider"></div>
+      <div class="sub-head">Custom web app</div>
+      <form id="custom-form" class="form-grid" novalidate>
+        <div class="field">
+          <label for="add-name">Name</label>
+          <input id="add-name" type="text" placeholder="Example App" maxlength="48" required>
+        </div>
+        <div class="field">
+          <label for="add-url">URL</label>
+          <input id="add-url" type="url" placeholder="https://example.com" required>
+        </div>
+        <div class="field span-2">
+          <label>Icon</label>
+          <div id="add-icons" class="icon-picker"></div>
+        </div>
+        <div class="field">
+          <label for="add-w">Custom width (optional)</label>
+          <input id="add-w" type="number" min="380" max="1600" placeholder="Default">
+        </div>
+        <div class="field">
+          <label for="add-h">Custom height (optional)</label>
+          <input id="add-h" type="number" min="420" max="1100" placeholder="Default">
+        </div>
+        <div class="field span-2">
+          <label for="add-hosts">Extra in-app hosts (comma-separated, optional)</label>
+          <input id="add-hosts" type="text" placeholder="auth.example.com, *.example.com">
+        </div>
+        <div class="check-row span-2">
+          <label class="check-label"><input id="add-notif" type="checkbox" checked>Desktop notifications</label>
+          <label class="check-label"><input id="add-badge" type="checkbox" checked>Unread dot</label>
+        </div>
+        <div class="actions span-2">
+          <button class="btn btn-primary btn-sm" type="submit">Add web app</button>
+          <button id="cancel-add-btn" class="btn btn-sm" type="button">Cancel</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="app-list" class="app-list" role="list"></div>
+  </section>
+
+  <section aria-labelledby="h-size">
+    <div class="section-head">
+      <h2 id="h-size">Size and Layout</h2>
+    </div>
+
+    <div id="size-presets" class="size-presets"></div>
+
+    <div class="size-inputs">
+      <div class="field">
+        <label for="cfg-w">Default width (px)</label>
+        <input id="cfg-w" type="number" min="380" max="1600" step="10">
+      </div>
+      <div class="field">
+        <label for="cfg-h">Default height (px)</label>
+        <input id="cfg-h" type="number" min="420" max="1100" step="10">
+      </div>
+    </div>
+    <p class="hint">You can also drag the top-right corner of the popup to resize live.</p>
+
+    <div class="seg-group">
+      <span class="seg-label">Dock capsule style</span>
+      <div id="density-seg" class="segmented" role="group" aria-label="Dock capsule style"></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-behavior">
+    <div class="section-head">
+      <h2 id="h-behavior">Behavior and Notifications</h2>
+    </div>
+
+    <div class="seg-group">
+      <span class="seg-label">Unread badge mode</span>
+      <div id="badge-seg" class="segmented" role="group" aria-label="Unread badge mode"></div>
+      <p id="badge-hint" class="hint"></p>
+    </div>
+
+    <div class="switch-list">
+      <label class="switch-row">
+        <span>Close when clicking outside</span>
+        <input id="cfg-outside" class="switch" type="checkbox" role="switch">
+      </label>
+      <label class="switch-row">
+        <span>Close with Esc</span>
+        <input id="cfg-esc" class="switch" type="checkbox" role="switch">
+      </label>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  "use strict";
+  const hub = window.chrome && window.chrome.webview;
+  const send = m => { if (hub) { try { hub.postMessage(m); } catch {} } };
+
+  const ICONS = [
+    "calendar", "chat", "mail", "outlook", "discord", "notes",
+    "spark", "music", "globe", "code", "terminal", "bookmark"
+  ];
+
+  const SIZE_PRESETS = [
+    { label: "Compact", w: 520, h: 650 },
+    { label: "Medium", w: 760, h: 650 },
+    { label: "Wide", w: 900, h: 650 },
+    { label: "Tall", w: 960, h: 760 }
+  ];
+
+  const DENSITY_OPTIONS = [
+    { value: "auto", label: "Auto" },
+    { value: "icons_and_names", label: "Icons + Names" },
+    { value: "icons_only", label: "Icons Only" }
+  ];
+
+  const BADGE_OPTIONS = [
+    { value: "new_activity", label: "New activity", hint: "Clears immediately when you open the tab; lights on new notifications or unread increases while hidden." },
+    { value: "title_count", label: "Title count", hint: "Shows a dot whenever the page title contains an unread count." },
+    { value: "off", label: "Off", hint: "Never draws unread dots on the dock or header." }
+  ];
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  function makeSvg(iconId) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 18 18");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.45");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.classList.add("ico");
+    const add = (tag, attrs) => {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      svg.appendChild(node);
+    };
+    switch (iconId) {
+      case "calendar":
+        add("rect", { x: "2", y: "3", width: "14", height: "13", rx: "2.8" });
+        add("line", { x1: "2.5", y1: "7.1", x2: "15.5", y2: "7.1" });
+        add("line", { x1: "5.8", y1: "1.6", x2: "5.8", y2: "4.2" });
+        add("line", { x1: "12.2", y1: "1.6", x2: "12.2", y2: "4.2" });
+        for (const [cx, cy] of [[5.8, 10.2], [9, 10.2], [12.2, 10.2], [5.8, 13], [9, 13]]) {
+          add("circle", { cx: String(cx), cy: String(cy), r: "0.9", fill: "currentColor", stroke: "none" });
+        }
+        break;
+      case "chat":
+        add("path", { d: "M3 13.8A6.8 6.8 0 1 1 6.2 15.6L2.1 16.4Z" });
+        add("path", { d: "M7 6.3C7 9 9 11 11.7 11" });
+        break;
+      case "mail":
+        add("rect", { x: "2", y: "3.5", width: "14", height: "11", rx: "2.2" });
+        add("polyline", { points: "2.8,4.8 9,9.8 15.2,4.8" });
+        break;
+      case "outlook":
+        add("rect", { x: "2", y: "5.2", width: "14", height: "10.4", rx: "2" });
+        add("polyline", { points: "4.5,5.2 4.5,2.5 13.5,2.5 13.5,5.2" });
+        add("polyline", { points: "2.8,6.8 9,10.8 15.2,6.8" });
+        break;
+      case "discord":
+        add("rect", { x: "2", y: "4.3", width: "14", height: "9.8", rx: "3.8" });
+        add("line", { x1: "5.2", y1: "4.3", x2: "6.4", y2: "2.6" });
+        add("line", { x1: "12.8", y1: "4.3", x2: "11.6", y2: "2.6" });
+        add("circle", { cx: "6.5", cy: "9.2", r: "1.2", fill: "currentColor", stroke: "none" });
+        add("circle", { cx: "11.5", cy: "9.2", r: "1.2", fill: "currentColor", stroke: "none" });
+        break;
+      case "notes":
+        add("polygon", { points: "3.5,2 11,2 14.5,5.5 14.5,16 3.5,16" });
+        add("polyline", { points: "11,2 11,5.5 14.5,5.5" });
+        add("line", { x1: "6", y1: "8.8", x2: "12", y2: "8.8" });
+        add("line", { x1: "6", y1: "11.4", x2: "12", y2: "11.4" });
+        add("line", { x1: "6", y1: "14", x2: "9.8", y2: "14" });
+        break;
+      case "spark":
+        add("path", { d: "M8.2 2.6C8.2 6.8 10.2 8.8 14.4 8.8C10.2 8.8 8.2 10.8 8.2 15C8.2 10.8 6.2 8.8 2 8.8C6.2 8.8 8.2 6.8 8.2 2.6Z" });
+        add("line", { x1: "14.4", y1: "2.4", x2: "14.4", y2: "5.2" });
+        add("line", { x1: "13", y1: "3.8", x2: "15.8", y2: "3.8" });
+        break;
+      case "music":
+        add("polyline", { points: "6.8,13.4 6.8,4.4 14.6,2.8 14.6,11.8" });
+        add("line", { x1: "6.8", y1: "7.2", x2: "14.6", y2: "5.6" });
+        add("ellipse", { cx: "4.9", cy: "13.6", rx: "2.1", ry: "1.6", fill: "currentColor", stroke: "none" });
+        add("ellipse", { cx: "12.7", cy: "12", rx: "2.1", ry: "1.6", fill: "currentColor", stroke: "none" });
+        break;
+      case "code":
+        add("polyline", { points: "6,5.2 2.2,9 6,12.8" });
+        add("polyline", { points: "12,5.2 15.8,9 12,12.8" });
+        add("line", { x1: "10.2", y1: "3.8", x2: "7.8", y2: "14.2" });
+        break;
+      case "terminal":
+        add("rect", { x: "2", y: "2.8", width: "14", height: "12.4", rx: "2.4" });
+        add("polyline", { points: "4.8,6.5 7.8,9 4.8,11.5" });
+        add("line", { x1: "9.4", y1: "11.5", x2: "13.2", y2: "11.5" });
+        break;
+      case "bookmark":
+        add("polygon", { points: "4.2,2.2 13.8,2.2 13.8,15.8 9,12.2 4.2,15.8" });
+        break;
+      default:
+        add("circle", { cx: "9", cy: "9", r: "6.8" });
+        add("ellipse", { cx: "9", cy: "9", rx: "3.1", ry: "6.8" });
+        add("line", { x1: "2.3", y1: "9", x2: "15.7", y2: "9" });
+        break;
+    }
+    return svg;
+  }
+
+  let state = {
+    config: {
+      default_width: 900,
+      default_height: 650,
+      pill_density: "auto",
+      auto_hide_outside_click: true,
+      esc_closes_popup: true,
+      unread_badge_mode: "new_activity",
+      apps: []
+    },
+    presets: [],
+    loaded: [],
+    activeApp: null
+  };
+
+  let addOpen = false;
+  let addIcon = "globe";
+  let editingId = null;
+  let deletingId = null;
+
+  const $ = id => document.getElementById(id);
+  const el = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+
+  function showError(msg) {
+    const box = $("error");
+    if (msg) {
+      box.textContent = msg;
+      box.hidden = false;
+    } else {
+      box.textContent = "";
+      box.hidden = true;
+    }
+  }
+
+  function applyTheme(theme) {
+    if (!theme) return;
+    const root = document.documentElement.style;
+    if (theme.font) root.setProperty("--font", `"${theme.font}", "Segoe UI Variable Text", system-ui, sans-serif`);
+    if (theme.textScale) root.setProperty("--scale", String(Math.min(Math.max(theme.textScale, 0.85), 1.25)));
+    if (theme.text) root.setProperty("--text", theme.text);
+    if (theme.textSecondary) root.setProperty("--text-muted", theme.textSecondary);
+    if (theme.accent) root.setProperty("--accent", theme.accent);
+    if (theme.accentText) root.setProperty("--accent-text", theme.accentText);
+    if (theme.hover) root.setProperty("--hover", theme.hover);
+    if (theme.pressed) root.setProperty("--pressed", theme.pressed);
+    if (theme.border) root.setProperty("--border", theme.border);
+    if (theme.divider) root.setProperty("--divider", theme.divider);
+    if (theme.danger) root.setProperty("--danger", theme.danger);
+    if (theme.wash) root.setProperty("--wash", theme.wash);
+    if (theme.dark) {
+      root.setProperty("--surface", "rgb(20 20 24 / 0.54)");
+      root.setProperty("--surface-strong", "rgb(18 18 22 / 0.78)");
+      root.setProperty("--input-bg", "rgb(12 12 15 / 0.68)");
+    } else {
+      root.setProperty("--surface", "rgb(255 255 255 / 0.58)");
+      root.setProperty("--surface-strong", "rgb(255 255 255 / 0.82)");
+      root.setProperty("--input-bg", "rgb(255 255 255 / 0.78)");
+    }
+  }
+
+  function parseOptionalInt(val) {
+    const s = String(val ?? "").trim();
+    if (!s) return null;
+    const n = Number.parseInt(s, 10);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function parseHosts(str) {
+    return String(str ?? "").split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  }
+
+  function hostOf(url) {
+    try { return new URL(url).hostname; } catch { return url; }
+  }
+
+  function buildIconPicker(container, selected, onSelect) {
+    container.replaceChildren(...ICONS.map(id => {
+      const btn = el("button", "icon-opt");
+      btn.type = "button";
+      btn.title = id;
+      btn.setAttribute("aria-label", id);
+      btn.setAttribute("aria-pressed", String(id === selected));
+      btn.appendChild(makeSvg(id));
+      btn.onclick = () => {
+        onSelect(id);
+        for (const child of container.children) {
+          child.setAttribute("aria-pressed", String(child.title === id));
+        }
+      };
+      return btn;
+    }));
+  }
+
+  function renderPresets() {
+    const existingIds = new Set(state.config.apps.map(a => a.id));
+    $("preset-grid").replaceChildren(...state.presets.map(p => {
+      const btn = el("button", "preset-chip");
+      btn.type = "button";
+      btn.append(makeSvg(p.icon), el("span", "chip-name", p.name));
+      if (existingIds.has(p.id)) {
+        btn.appendChild(el("span", "chip-tag", "Added"));
+      }
+      btn.onclick = () => {
+        showError("");
+        send({
+          cmd: "app:add",
+          app: {
+            id: p.id,
+            name: p.name,
+            url: p.url,
+            icon: p.icon,
+            in_app_hosts: p.in_app_hosts || [],
+            width: null,
+            height: null,
+            notifications: true,
+            show_badge: true
+          }
+        });
+      };
+      return btn;
+    }));
+  }
+
+  function renderApps() {
+    const apps = state.config.apps || [];
+    const loadedSet = new Set(state.loaded || []);
+    const inactiveLoaded = state.loaded.length;
+    const unloadBtn = $("unload-btn");
+    unloadBtn.disabled = inactiveLoaded === 0;
+    unloadBtn.textContent = inactiveLoaded > 0 ? `Unload inactive (${inactiveLoaded})` : "Unload inactive tabs";
+
+    const list = $("app-list");
+    list.replaceChildren(...apps.map((app, index) => {
+      const item = el("div", "app-item");
+      item.setAttribute("role", "listitem");
+
+      const row = el("div", "app-row");
+      const ico = el("div", "app-ico");
+      ico.appendChild(makeSvg(app.icon));
+
+      const meta = el("div", "app-meta");
+      const titleLine = el("div", "app-title-line");
+      titleLine.appendChild(el("span", "app-name", app.name));
+      if (loadedSet.has(app.id)) {
+        titleLine.appendChild(el("span", "ram-tag", "Loaded"));
+      }
+      const sizeNote = (app.width || app.height)
+        ? `   ${app.width || state.config.default_width} × ${app.height || state.config.default_height}`
+        : "";
+      meta.append(titleLine, el("div", "app-sub", hostOf(app.url) + sizeNote));
+
+      const actions = el("div", "row-actions");
+      const upBtn = el("button", "btn btn-sm btn-icon", "↑");
+      upBtn.type = "button";
+      upBtn.title = "Move up";
+      upBtn.setAttribute("aria-label", `Move ${app.name} up`);
+      upBtn.disabled = index === 0;
+      upBtn.onclick = () => reorder(index, index - 1);
+
+      const downBtn = el("button", "btn btn-sm btn-icon", "↓");
+      downBtn.type = "button";
+      downBtn.title = "Move down";
+      downBtn.setAttribute("aria-label", `Move ${app.name} down`);
+      downBtn.disabled = index === apps.length - 1;
+      downBtn.onclick = () => reorder(index, index + 1);
+
+      const editBtn = el("button", "btn btn-sm", editingId === app.id ? "Close" : "Edit");
+      editBtn.type = "button";
+      editBtn.onclick = () => {
+        deletingId = null;
+        editingId = editingId === app.id ? null : app.id;
+        renderApps();
+      };
+
+      const delBtn = el("button", "btn btn-sm btn-danger", "Delete");
+      delBtn.type = "button";
+      delBtn.disabled = apps.length <= 1;
+      delBtn.onclick = () => {
+        editingId = null;
+        deletingId = deletingId === app.id ? null : app.id;
+        renderApps();
+      };
+
+      actions.append(upBtn, downBtn, editBtn, delBtn);
+      row.append(ico, meta, actions);
+      item.appendChild(row);
+
+      if (editingId === app.id) {
+        item.appendChild(buildEditBox(app));
+      } else if (deletingId === app.id) {
+        item.appendChild(buildDeleteBox(app));
+      }
+      return item;
+    }));
+  }
+
+  function reorder(from, to) {
+    const ids = state.config.apps.map(a => a.id);
+    if (to < 0 || to >= ids.length) return;
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved);
+    send({ cmd: "app:reorder", ids });
+  }
+
+  function buildEditBox(app) {
+    const form = el("form", "inline-box");
+    form.noValidate = true;
+    let selectedIcon = app.icon || "globe";
+
+    const grid = el("div", "form-grid");
+    const mkInput = (labelText, type, value, placeholder, attrs = {}) => {
+      const wrap = el("div", "field");
+      const lab = el("label", "", labelText);
+      const inp = document.createElement("input");
+      inp.type = type;
+      inp.value = value ?? "";
+      if (placeholder) inp.placeholder = placeholder;
+      for (const [k, v] of Object.entries(attrs)) inp.setAttribute(k, v);
+      wrap.append(lab, inp);
+      return { wrap, inp };
+    };
+
+    const nameF = mkInput("Name", "text", app.name, "App name", { maxlength: "48" });
+    const urlF = mkInput("URL", "url", app.url, "https://example.com");
+    const wF = mkInput("Custom width (blank = default)", "number", app.width ?? "", "Default", { min: "380", max: "1600" });
+    const hF = mkInput("Custom height (blank = default)", "number", app.height ?? "", "Default", { min: "420", max: "1100" });
+    const hostsF = mkInput("Extra in-app hosts (comma-separated)", "text", (app.in_app_hosts || []).join(", "), "accounts.example.com");
+    hostsF.wrap.classList.add("span-2");
+
+    const iconField = el("div", "field span-2");
+    iconField.appendChild(el("label", "", "Icon"));
+    const iconPicker = el("div", "icon-picker");
+    buildIconPicker(iconPicker, selectedIcon, id => { selectedIcon = id; });
+    iconField.appendChild(iconPicker);
+
+    const checks = el("div", "check-row span-2");
+    const mkCheck = (text, checked) => {
+      const lab = el("label", "check-label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = !!checked;
+      lab.append(box, document.createTextNode(text));
+      return { lab, box };
+    };
+    const notifC = mkCheck("Desktop notifications", app.notifications);
+    const badgeC = mkCheck("Unread dot", app.show_badge);
+    checks.append(notifC.lab, badgeC.lab);
+
+    grid.append(nameF.wrap, urlF.wrap, iconField, wF.wrap, hF.wrap, hostsF.wrap, checks);
+
+    const btns = el("div", "actions");
+    const saveBtn = el("button", "btn btn-primary btn-sm", "Save changes");
+    saveBtn.type = "submit";
+    const cancelBtn = el("button", "btn btn-sm", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.onclick = () => { editingId = null; renderApps(); };
+    btns.append(saveBtn, cancelBtn);
+
+    if (state.loaded.includes(app.id)) {
+      const unloadOne = el("button", "btn btn-sm", "Unload tab");
+      unloadOne.type = "button";
+      unloadOne.onclick = () => send({ cmd: "tab:unload", id: app.id });
+      btns.appendChild(unloadOne);
+    }
+
+    form.append(grid, btns);
+    form.onsubmit = e => {
+      e.preventDefault();
+      showError("");
+      send({
+        cmd: "app:update",
+        id: app.id,
+        app: {
+          name: nameF.inp.value.trim(),
+          url: urlF.inp.value.trim(),
+          icon: selectedIcon,
+          in_app_hosts: parseHosts(hostsF.inp.value),
+          width: parseOptionalInt(wF.inp.value),
+          height: parseOptionalInt(hF.inp.value),
+          notifications: notifC.box.checked,
+          show_badge: badgeC.box.checked
+        }
+      });
+      editingId = null;
+    };
+    return form;
+  }
+
+  function buildDeleteBox(app) {
+    const box = el("div", "inline-box");
+    box.appendChild(el("div", "status-line", `Remove ${app.name} from your dock?`));
+    const clearLab = el("label", "check-label");
+    const clearBox = document.createElement("input");
+    clearBox.type = "checkbox";
+    clearBox.checked = false;
+    clearLab.append(clearBox, document.createTextNode("Also clear saved login data"));
+    box.appendChild(clearLab);
+
+    const btns = el("div", "actions");
+    const confirmBtn = el("button", "btn btn-danger btn-sm", "Remove app");
+    confirmBtn.type = "button";
+    confirmBtn.onclick = () => {
+      deletingId = null;
+      send({ cmd: "app:delete", id: app.id, clear_session: clearBox.checked });
+    };
+    const cancelBtn = el("button", "btn btn-sm", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.onclick = () => { deletingId = null; renderApps(); };
+    btns.append(confirmBtn, cancelBtn);
+    box.appendChild(btns);
+    return box;
+  }
+
+  function renderSizeAndBehavior() {
+    const cfg = state.config;
+    $("size-presets").replaceChildren(...SIZE_PRESETS.map(p => {
+      const btn = el("button", "preset-size-btn");
+      btn.type = "button";
+      const match = cfg.default_width === p.w && cfg.default_height === p.h;
+      btn.setAttribute("aria-pressed", String(match));
+      btn.append(el("strong", "", p.label), el("span", "", `${p.w} × ${p.h}`));
+      btn.onclick = () => send({ cmd: "config:save", patch: { default_width: p.w, default_height: p.h } });
+      return btn;
+    }));
+
+    const wInput = $("cfg-w");
+    const hInput = $("cfg-h");
+    if (document.activeElement !== wInput) wInput.value = String(cfg.default_width);
+    if (document.activeElement !== hInput) hInput.value = String(cfg.default_height);
+
+    $("density-seg").replaceChildren(...DENSITY_OPTIONS.map(opt => {
+      const btn = el("button", "seg-btn", opt.label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(cfg.pill_density === opt.value));
+      btn.onclick = () => send({ cmd: "config:save", patch: { pill_density: opt.value } });
+      return btn;
+    }));
+
+    $("badge-seg").replaceChildren(...BADGE_OPTIONS.map(opt => {
+      const btn = el("button", "seg-btn", opt.label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(cfg.unread_badge_mode === opt.value));
+      btn.onclick = () => send({ cmd: "config:save", patch: { unread_badge_mode: opt.value } });
+      return btn;
+    }));
+    const activeBadge = BADGE_OPTIONS.find(o => o.value === cfg.unread_badge_mode) || BADGE_OPTIONS[0];
+    $("badge-hint").textContent = activeBadge.hint;
+
+    $("cfg-outside").checked = !!cfg.auto_hide_outside_click;
+    $("cfg-esc").checked = !!cfg.esc_closes_popup;
+  }
+
+  function renderAll() {
+    $("add-drawer").hidden = !addOpen;
+    $("toggle-add-btn").textContent = addOpen ? "Close" : "+ Add app";
+    renderPresets();
+    renderApps();
+    renderSizeAndBehavior();
+  }
+
+  // Wire static controls
+  buildIconPicker($("add-icons"), addIcon, id => { addIcon = id; });
+
+  $("toggle-add-btn").onclick = () => {
+    addOpen = !addOpen;
+    showError("");
+    renderAll();
+  };
+  $("cancel-add-btn").onclick = () => {
+    addOpen = false;
+    showError("");
+    renderAll();
+  };
+  $("unload-btn").onclick = () => send({ cmd: "tabs:unload_inactive" });
+
+  $("custom-form").onsubmit = e => {
+    e.preventDefault();
+    showError("");
+    const url = $("add-url").value.trim();
+    const name = $("add-name").value.trim();
+    if (!url) {
+      showError("Enter a valid http:// or https:// web address.");
+      return;
+    }
+    send({
+      cmd: "app:add",
+      app: {
+        name: name || hostOf(url),
+        url,
+        icon: addIcon,
+        in_app_hosts: parseHosts($("add-hosts").value),
+        width: parseOptionalInt($("add-w").value),
+        height: parseOptionalInt($("add-h").value),
+        notifications: $("add-notif").checked,
+        show_badge: $("add-badge").checked
+      }
+    });
+    $("custom-form").reset();
+    $("add-notif").checked = true;
+    $("add-badge").checked = true;
+    addIcon = "globe";
+    buildIconPicker($("add-icons"), addIcon, id => { addIcon = id; });
+    addOpen = false;
+    renderAll();
+  };
+
+  const commitSize = () => {
+    const w = parseOptionalInt($("cfg-w").value);
+    const h = parseOptionalInt($("cfg-h").value);
+    if (w && h) {
+      send({ cmd: "config:save", patch: { default_width: w, default_height: h } });
+    }
+  };
+  $("cfg-w").onchange = commitSize;
+  $("cfg-h").onchange = commitSize;
+  $("cfg-outside").onchange = e => send({ cmd: "config:save", patch: { auto_hide_outside_click: e.target.checked } });
+  $("cfg-esc").onchange = e => send({ cmd: "config:save", patch: { esc_closes_popup: e.target.checked } });
+
+  addEventListener("keydown", e => {
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (e.key === "Escape" && !/^(INPUT|TEXTAREA|SELECT)$/.test(tag || "")) {
+      send({ cmd: "escape" });
+    }
+  });
+
+  if (hub) {
+    hub.addEventListener("message", e => {
+      const m = e.data || {};
+      if (m.type === "state") {
+        if (m.config) state.config = m.config;
+        if (m.presets) state.presets = m.presets;
+        if (m.loaded) state.loaded = m.loaded;
+        if (m.activeApp !== undefined) state.activeApp = m.activeApp;
+        applyTheme(m.theme);
+        if (m.error) showError(m.error);
+        else showError("");
+        renderAll();
+      } else if (m.type === "show" || m.type === "hide") {
+        const root = document.documentElement;
+        root.style.transition = `opacity ${Number(m.ms) || 0}ms ease`;
+        root.style.opacity = m.type === "hide" ? "0" : "";
+      }
+    });
+  }
+
+  renderAll();
+  send({ cmd: "ready" });
+})();
+</script>
+</body>
+</html>

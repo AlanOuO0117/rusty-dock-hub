@@ -1,8 +1,8 @@
 [package]
 name = "rusty-dock-hub"
-version = "0.2.0"
+version = "2.0.0"
 edition = "2024"
-description = "Google Calendar and WhatsApp capsule beside the RustyFiles Dock"
+description = "Customizable HyperGlass web-widget dock beside the RustyFiles Dock"
 license = "MIT"
 repository = "https://github.com/AlanOuO0117/rusty-dock-hub"
 publish = false

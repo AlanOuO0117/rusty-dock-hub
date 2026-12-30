@@ -1,5 +1,5 @@
-//! What the two web views have in common: where a link may go, the user's own browser, the data folders, the script run in their
-//! pages and what that script may tell.
+//! Shared web view utilities: host parsing, routing, default browser launch, profile folders,
+//! logging, the injected page script, and Settings IPC messages.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -9,10 +9,12 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, w};
 
-use crate::popup::Tab;
+use crate::config::{AppDraft, ConfigPatch};
 
-/// Run in each document of both web views before its own scripts: keys, the file picker, fading, scrollbars.
+/// Run in each document of every web app before its own scripts: keys, the file picker, fading, scrollbars.
 pub const SCRIPT: &str = include_str!("../ui/page.js");
+/// Offline HyperGlass Settings UI embedded directly into the binary.
+pub const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
 
 /// Where an address belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub fn host(url: &str) -> Option<(String, bool)> {
 }
 
 /// The route of an address for a site: `own` says which hosts are its own, and only over `https`.
+#[allow(dead_code)]
 pub fn route(url: &str, own: impl Fn(&str) -> bool) -> Route {
     match host(url) {
         Some((host, true)) if own(&host) => Route::Inside,
@@ -75,7 +78,7 @@ pub fn log(line: impl FnOnce() -> String) {
     }
 }
 
-/// What a page can tell the program. The pages are somebody else's: they can do no more than this.
+/// What a third-party web app page can tell the program.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Message {
@@ -87,7 +90,40 @@ pub enum Message {
     /// The file picker is open: the panel stays while it is.
     Picking { on: bool },
     /// A notification of the page's own has been clicked: it wants to be seen.
-    OpenTab { tab: Tab },
+    OpenTab {
+        #[serde(default)]
+        tab: Option<String>,
+    },
+}
+
+/// IPC commands sent from our own offline Settings WebView2 (`ui/settings.html`).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd")]
+pub enum SettingsCommand {
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "escape")]
+    Escape,
+    #[serde(rename = "config:save")]
+    ConfigSave { patch: ConfigPatch },
+    #[serde(rename = "app:add")]
+    AppAdd { app: AppDraft },
+    #[serde(rename = "app:update")]
+    AppUpdate { id: String, app: AppDraft },
+    #[serde(rename = "app:delete")]
+    AppDelete {
+        id: String,
+        #[serde(default)]
+        clear_session: bool,
+    },
+    #[serde(rename = "app:reorder")]
+    AppReorder { ids: Vec<String> },
+    #[serde(rename = "tabs:unload_inactive")]
+    TabsUnloadInactive,
+    #[serde(rename = "tab:unload")]
+    TabUnload { id: String },
+    #[serde(rename = "tab:open")]
+    TabOpen { id: String },
 }
 
 #[cfg(test)]
@@ -111,13 +147,25 @@ mod tests {
         assert_eq!(of(r#"{"cmd":"escape"}"#), Some(Message::Escape));
         assert_eq!(of(r#"{"cmd":"picking","on":true}"#), Some(Message::Picking { on: true }));
         assert_eq!(of(r#"{"cmd":"composing","on":false}"#), Some(Message::Composing { on: false }));
-        assert_eq!(of(r#"{"cmd":"open_tab","tab":"whatsapp"}"#), Some(Message::OpenTab { tab: Tab::WhatsApp }));
-        assert_eq!(of(r#"{"cmd":"open_tab","tab":"calendar"}"#), Some(Message::OpenTab { tab: Tab::Calendar }));
-        assert_eq!(of(r#"{"cmd":"open_tab","tab":"mail"}"#), None);
-        assert_eq!(of(r#"{"cmd":"open_tab"}"#), None);
+        assert_eq!(of(r#"{"cmd":"open_tab"}"#), Some(Message::OpenTab { tab: None }));
+        assert_eq!(of(r#"{"cmd":"open_tab","tab":"whatsapp"}"#), Some(Message::OpenTab { tab: Some("whatsapp".into()) }));
         for not in [r#"{"cmd":"sign_out"}"#, r#"{"cmd":"picking"}"#, "\"escape\"", "{}"] {
             assert_eq!(of(not), None, "{not}");
         }
+    }
+
+    #[test]
+    fn settings_commands_deserialize_cleanly() {
+        assert!(matches!(serde_json::from_str::<SettingsCommand>(r#"{"cmd":"ready"}"#), Ok(SettingsCommand::Ready)));
+        assert!(matches!(serde_json::from_str::<SettingsCommand>(r#"{"cmd":"tabs:unload_inactive"}"#), Ok(SettingsCommand::TabsUnloadInactive)));
+        assert!(matches!(
+            serde_json::from_str::<SettingsCommand>(r#"{"cmd":"app:delete","id":"gmail","clear_session":true}"#),
+            Ok(SettingsCommand::AppDelete { id, clear_session: true }) if id == "gmail"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<SettingsCommand>(r#"{"cmd":"config:save","patch":{"pill_density":"icons_only","unread_badge_mode":"new_activity"}}"#),
+            Ok(SettingsCommand::ConfigSave { .. })
+        ));
     }
 
     #[test]

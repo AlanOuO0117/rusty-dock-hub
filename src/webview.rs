@@ -26,11 +26,11 @@ pub struct Host {
 }
 
 /// What it shows first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Load {
     /// A page of ours, built into the program.
-    Html(&'static str),
-    Url(&'static str),
+    Html(String),
+    Url(String),
 }
 
 pub struct Options {
@@ -113,11 +113,11 @@ fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
     Ok(CoTaskMemPWSTR::from(p).to_string())
 }
 
-fn go(view: &ICoreWebView2, load: Load) -> Result<()> {
+fn go(view: &ICoreWebView2, load: &Load) -> Result<()> {
     unsafe {
         match load {
-            Load::Html(page) => view.NavigateToString(&HSTRING::from(page)),
-            Load::Url(url) => view.Navigate(&HSTRING::from(url)),
+            Load::Html(page) => view.NavigateToString(&HSTRING::from(page.as_str())),
+            Load::Url(url) => view.Navigate(&HSTRING::from(url.as_str())),
         }
     }
 }
@@ -277,10 +277,10 @@ impl Host {
                     let load = options.load;
                     view.AddScriptToExecuteOnDocumentCreated(
                         &HSTRING::from(script),
-                        &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| go(&first, load))),
+                        &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| go(&first, &load))),
                     )?;
                 }
-                None => go(&view, options.load)?,
+                None => go(&view, &options.load)?,
             }
             Ok(Host { controller, view, browser, shown: Cell::new(false), bounds: Cell::new(RECT::default()), dark: Cell::new(None) })
         }
@@ -313,6 +313,11 @@ impl Host {
 
     pub fn tell(&self, json: &str) {
         let _ = unsafe { self.view.PostWebMessageAsJson(&HSTRING::from(json)) };
+    }
+
+    /// Reads the current `document.title` directly from WebView2 so unread counts never stay stale.
+    pub fn document_title(&self) -> Option<String> {
+        text(|p| unsafe { self.view.DocumentTitle(p) }).ok()
     }
 
     /// The tone its pages see as `prefers-color-scheme`, which WhatsApp's own "system default" theme follows.

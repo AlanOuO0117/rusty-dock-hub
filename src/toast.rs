@@ -13,7 +13,6 @@ use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 use windows::core::{HSTRING, IInspectable, PCWSTR, PWSTR, Result, w};
 
-use crate::popup::Tab;
 use crate::site;
 
 /// The name Windows knows the toasts by. `scripts/uninstall.ps1` removes its key.
@@ -23,7 +22,7 @@ const KEPT: usize = 64;
 
 struct Toast {
     id: u32,
-    tab: Tab,
+    app_id: String,
     web: ICoreWebView2Notification,
     // (Windows tells of a click only as long as the toast is held)
     _shown: ToastNotification,
@@ -71,7 +70,7 @@ fn xml(title: &str, body: &str, silent: bool) -> String {
 }
 
 /// Shows a page's notification. `clicked` is called with the toast's number, on a thread of Windows' own.
-pub fn show(tab: Tab, web: ICoreWebView2Notification, clicked: fn(u32)) -> Result<()> {
+pub fn show(app_id: String, web: ICoreWebView2Notification, clicked: fn(u32)) -> Result<()> {
     let title = text(|p| unsafe { web.Title(p) });
     let body = text(|p| unsafe { web.Body(p) });
     let tag = text(|p| unsafe { web.Tag(p) });
@@ -86,7 +85,7 @@ pub fn show(tab: Tab, web: ICoreWebView2Notification, clicked: fn(u32)) -> Resul
     // (a page's tag replaces its earlier notification, as in a browser; Windows takes 64 characters)
     if !tag.is_empty() {
         toast.SetTag(&HSTRING::from(tag.chars().take(64).collect::<String>()))?;
-        toast.SetGroup(&HSTRING::from(if tab == Tab::Calendar { "calendar" } else { "whatsapp" }))?;
+        toast.SetGroup(&HSTRING::from(app_id.chars().take(64).collect::<String>()))?;
     }
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
         clicked(id);
@@ -107,7 +106,7 @@ pub fn show(tab: Tab, web: ICoreWebView2Notification, clicked: fn(u32)) -> Resul
         site::log(|| format!("reported shown: {shown:?}"));
     }
     LIVE.with_borrow_mut(|live| {
-        live.push_back(Toast { id, tab, web, _shown: toast });
+        live.push_back(Toast { id, app_id, web, _shown: toast });
         if live.len() > KEPT {
             live.pop_front();
         }
@@ -115,12 +114,12 @@ pub fn show(tab: Tab, web: ICoreWebView2Notification, clicked: fn(u32)) -> Resul
     Ok(())
 }
 
-/// A toast has been clicked: the page hears of it, and the tab it belongs to is returned.
-pub fn clicked(id: u32) -> Option<Tab> {
-    let (tab, web) = LIVE.with_borrow(|live| live.iter().find(|t| t.id == id).map(|t| (t.tab, t.web.clone())))?;
+/// A toast has been clicked: the page hears of it, and the app ID it belongs to is returned.
+pub fn clicked(id: u32) -> Option<String> {
+    let (app_id, web) = LIVE.with_borrow(|live| live.iter().find(|t| t.id == id).map(|t| (t.app_id.clone(), t.web.clone())))?;
     let reported = unsafe { web.ReportClicked() };
     site::log(|| format!("reported clicked: {reported:?}"));
-    Some(tab)
+    Some(app_id)
 }
 
 #[cfg(test)]

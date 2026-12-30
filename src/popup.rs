@@ -1,36 +1,26 @@
-//! The panel that rises over the capsule: its state, its place, its motion, which of its two web views is shown, and the native part
-//! of its picture (the header, and a note while there is no page). Calendar and WhatsApp are web views, see `webview.rs`.
+//! The panel that rises over the capsule: its state, dynamic size & live drag-resize bounds,
+//! motion, dynamic header tab strip (apps + unread dots + Settings toggle), and WebView2 bounds.
 
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::core::Result;
 
+use crate::config::{AppEntry, DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH};
 use crate::dock::{GAP, Screen, height, width};
-use crate::glass::{Align, Box2, Canvas, Type};
+use crate::glass::{Align, Box2, Canvas, Fonts, Type};
 use crate::look::{Color, Look, Palette, fade};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Tab {
-    #[default]
-    Calendar,
-    WhatsApp,
+/// Which content the popup currently displays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum View {
+    App(String),
+    Settings,
 }
 
-impl Tab {
-    pub const ALL: [Tab; 2] = [Tab::Calendar, Tab::WhatsApp];
-
-    pub fn other(self) -> Tab {
-        if self == Tab::Calendar { Tab::WhatsApp } else { Tab::Calendar }
-    }
-
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    pub fn of_index(i: usize) -> Option<Tab> {
-        Tab::ALL.get(i).copied()
+impl Default for View {
+    fn default() -> Self {
+        View::App("calendar".to_string())
     }
 }
 
@@ -41,33 +31,84 @@ impl Tab {
 pub enum Change {
     None,
     Open,
-    /// It stays open and shows the other tab, or the pin turned.
+    /// It stays open and shows another view, or the pin toggled.
     Redraw,
     Close,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     pub open: bool,
-    pub tab: Tab,
+    pub view: View,
+    /// Last active app ID, so closing Settings returns cleanly to it.
+    pub last_app: String,
     /// A pinned panel stays when the user works elsewhere and at Esc.
     pub pinned: bool,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self::new("calendar")
+    }
+}
+
 impl State {
-    /// A capsule button: opens its tab, switches to it, or closes the panel that shows it already.
-    pub fn press(&mut self, tab: Tab) -> Change {
-        if self.open && self.tab == tab { self.close() } else { self.show(tab) }
+    pub fn new(initial_app: impl Into<String>) -> Self {
+        let id = initial_app.into();
+        Self { open: false, view: View::App(id.clone()), last_app: id, pinned: false }
     }
 
-    /// Opens the panel on this tab; one that shows it already stays.
-    pub fn show(&mut self, tab: Tab) -> Change {
-        let was = *self;
-        (self.open, self.tab) = (true, tab);
-        match (was.open, was.tab == tab) {
+    pub fn active_app(&self) -> Option<&str> {
+        match &self.view {
+            View::App(id) => Some(id.as_str()),
+            View::Settings => None,
+        }
+    }
+
+    /// Clicking a capsule button: opens that app, switches to it, or closes the panel if already showing it.
+    pub fn press_app(&mut self, id: &str) -> Change {
+        if self.open && self.view == View::App(id.to_string()) {
+            self.close()
+        } else {
+            self.show_app(id)
+        }
+    }
+
+    /// Opens the panel on `id`; if already showing `id`, stays open without change.
+    pub fn show_app(&mut self, id: &str) -> Change {
+        let target = View::App(id.to_string());
+        let was_open = self.open;
+        let same = self.view == target;
+        self.open = true;
+        self.view = target;
+        self.last_app = id.to_string();
+        match (was_open, same) {
             (false, _) => Change::Open,
             (true, false) => Change::Redraw,
             (true, true) => Change::None,
+        }
+    }
+
+    /// Opens the panel directly on Settings.
+    pub fn show_settings(&mut self) -> Change {
+        let was_open = self.open;
+        let same = self.view == View::Settings;
+        self.open = true;
+        self.view = View::Settings;
+        match (was_open, same) {
+            (false, _) => Change::Open,
+            (true, false) => Change::Redraw,
+            (true, true) => Change::None,
+        }
+    }
+
+    /// Toggles the Settings view in the header.
+    pub fn toggle_settings(&mut self) -> Change {
+        if self.open && self.view == View::Settings {
+            let back = self.last_app.clone();
+            self.show_app(&back)
+        } else {
+            self.show_settings()
         }
     }
 
@@ -81,9 +122,22 @@ impl State {
         if self.pinned { Change::None } else { self.close() }
     }
 
-    /// The close button, or the active capsule button: also a pinned panel.
+    /// The close button or active capsule button: closes even when pinned.
     pub fn close(&mut self) -> Change {
         if std::mem::take(&mut self.open) { Change::Close } else { Change::None }
+    }
+
+    /// Ensures `view` and `last_app` still point to an existing app after an app is deleted.
+    pub fn ensure_valid(&mut self, apps: &[AppEntry]) {
+        let Some(first) = apps.first() else { return };
+        if !apps.iter().any(|a| a.id == self.last_app) {
+            self.last_app = first.id.clone();
+        }
+        if let View::App(id) = &self.view
+            && !apps.iter().any(|a| &a.id == id)
+        {
+            self.view = View::App(first.id.clone());
+        }
     }
 }
 
@@ -115,37 +169,42 @@ impl Whose {
 pub struct Hold {
     /// An input method is composing in one of them.
     pub composing: bool,
-    /// WhatsApp's file picker is open: its dialog may come to the front, and the panel waits for it.
+    /// A file picker is open: its dialog may come to the front, and the panel waits for it.
     pub picking: bool,
 }
 
-/// Whether the pid of a window is that of one of the web views' browsers. Each web view has a browser of its own.
+/// Whether the pid of a window is that of one of the web views' browsers.
 pub fn of_browser(pid: u32, browsers: &[Option<u32>]) -> bool {
     pid != 0 && browsers.contains(&Some(pid))
 }
 
-// ---- The two web views
-
-/// Whether the web view of `view` is on the screen: only the open tab's, once its page is there, while the panel is open or on its
-/// way. A switch of tabs shows one and hides the other; neither is ever made again or reloaded for it.
-pub fn visible(view: Tab, state: State, moving: bool, ready: bool) -> bool {
-    ready && view == state.tab && (state.open || moving)
+/// Whether the web view for `view` should be visible right now.
+pub fn visible(view: &View, state: &State, moving: bool, ready: bool) -> bool {
+    ready && *view == state.view && (state.open || moving)
 }
 
-// ---- Place
+// ---- Place & Live Drag-Resize
 
-/// Logical px, for both tabs.
-pub const WIDTH: f32 = 900.0;
-pub const HEIGHT: f32 = 650.0;
+#[cfg(test)]
+pub const WIDTH: f32 = DEFAULT_WIDTH as f32;
+#[cfg(test)]
+pub const HEIGHT: f32 = DEFAULT_HEIGHT as f32;
 pub const RADIUS: f32 = 8.0;
 
-/// The panel's rectangle: lined up with the capsule's left edge, one gap above it (under it for a Dock at the top), clear of the
-/// pinned apps and inside the work area. Where the screen is too small the panel is smaller, it never covers the capsule.
+/// Places the panel at default size (`900 x 650`).
+#[allow(dead_code)]
 pub fn place(capsule: &RECT, apps: Option<&RECT>, screen: &Screen, at_top: bool) -> RECT {
+    place_sized(capsule, apps, screen, at_top, DEFAULT_WIDTH, DEFAULT_HEIGHT)
+}
+
+/// Places the panel at `target_w x target_h` logical px, clamped to valid bounds and monitor work area.
+pub fn place_sized(capsule: &RECT, apps: Option<&RECT>, screen: &Screen, at_top: bool, target_w: i32, target_h: i32) -> RECT {
     let gap = (GAP * height(capsule) as f32 / 48.0).round() as i32;
     let work = &screen.work;
-    let w = ((WIDTH * screen.scale).round() as i32).min(width(work));
-    let h = (HEIGHT * screen.scale).round() as i32;
+    let lw = target_w.clamp(MIN_WIDTH, MAX_WIDTH) as f32;
+    let lh = target_h.clamp(MIN_HEIGHT, MAX_HEIGHT) as f32;
+    let w = ((lw * screen.scale).round() as i32).min(width(work)).max(1);
+    let h = ((lh * screen.scale).round() as i32).max(1);
     let left = capsule.left.min(work.right - w).max(work.left);
     let apps = apps.filter(|a| a.left < left + w && a.right > left);
     if at_top {
@@ -159,6 +218,73 @@ pub fn place(capsule: &RECT, apps: Option<&RECT>, screen: &Screen, at_top: bool)
     }
 }
 
+/// Which free border/corner of the popup is under the pointer for drag-resizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeEdge {
+    Top,
+    Bottom,
+    Right,
+    TopRight,
+    BottomRight,
+}
+
+/// Hit-tests the popup's resize grip in client pixels.
+/// Keeps clear of the Close button (`12px` right margin, `8px` top margin).
+pub fn hit_test_resize(x: i32, y: i32, w: i32, h: i32, scale: f32, at_top: bool) -> Option<ResizeEdge> {
+    if x < 0 || y < 0 || x > w || y > h {
+        return None;
+    }
+    let grip = (8.0 * scale).round().max(6.0) as i32;
+    let corner = (11.0 * scale).round().max(9.0) as i32;
+    let on_right = x >= w - grip;
+    if at_top {
+        let on_bottom = y >= h - grip;
+        if (x >= w - corner && on_bottom) || (on_right && y >= h - corner) {
+            Some(ResizeEdge::BottomRight)
+        } else if on_bottom {
+            Some(ResizeEdge::Bottom)
+        } else if on_right {
+            Some(ResizeEdge::Right)
+        } else {
+            None
+        }
+    } else {
+        let on_top = y < grip;
+        if (x >= w - corner && on_top) || (on_right && y < corner) {
+            Some(ResizeEdge::TopRight)
+        } else if on_top {
+            Some(ResizeEdge::Top)
+        } else if on_right {
+            Some(ResizeEdge::Right)
+        } else {
+            None
+        }
+    }
+}
+
+/// Clamps a live drag-resize rectangle to configured min/max logical bounds and monitor work area,
+/// keeping the Dock-anchored corner (`left` + `bottom`, or `left` + `top` for top Dock) stationary.
+pub fn clamp_drag_rect(proposed: RECT, anchor: RECT, work: &RECT, scale: f32, at_top: bool) -> RECT {
+    let left = anchor.left;
+    let min_w = ((MIN_WIDTH as f32 * scale).round() as i32).min(work.right - left).max(1);
+    let max_w = ((MAX_WIDTH as f32 * scale).round() as i32).min(work.right - left).max(min_w);
+    let w = width(&proposed).clamp(min_w, max_w);
+
+    if at_top {
+        let top = anchor.top;
+        let min_h = ((MIN_HEIGHT as f32 * scale).round() as i32).min(work.bottom - top).max(1);
+        let max_h = ((MAX_HEIGHT as f32 * scale).round() as i32).min(work.bottom - top).max(min_h);
+        let h = height(&proposed).clamp(min_h, max_h);
+        RECT { left, top, right: left + w, bottom: top + h }
+    } else {
+        let bottom = anchor.bottom;
+        let min_h = ((MIN_HEIGHT as f32 * scale).round() as i32).min(bottom - work.top).max(1);
+        let max_h = ((MAX_HEIGHT as f32 * scale).round() as i32).min(bottom - work.top).max(min_h);
+        let h = height(&proposed).clamp(min_h, max_h);
+        RECT { left, top: bottom - h, right: left + w, bottom }
+    }
+}
+
 // ---- Motion
 
 pub const OPENING: f32 = 180.0;
@@ -166,7 +292,6 @@ pub const CLOSING: f32 = 130.0;
 /// How far the panel rises, logical px.
 const RISE: f32 = 16.0;
 
-/// The way between shut (0) and open (1). A change of mind on the way turns it round where it is.
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
     at: f32,
@@ -197,44 +322,109 @@ impl Motion {
         self.at == if self.opening { 1.0 } else { 0.0 }
     }
 
-    /// How much of the panel is there: a cubic that opens fast and settles, and the same backwards, which leaves gently.
     pub fn shown(&self) -> f32 {
         1.0 - (1.0 - self.at).powi(3)
     }
 
-    /// How far the panel still is from its place, device px.
     pub fn offset(&self, scale: f32) -> i32 {
         (RISE * scale * (1.0 - self.shown())).round() as i32
     }
 }
 
-/// The panel waits this long for its glass before it starts to rise, so that it does not come up as a plain box first.
 pub const GLASS_WAIT: Duration = Duration::from_millis(200);
 
 // ---- Picture (logical px)
 
-const HEADER: f32 = 44.0;
-const TAB_W: f32 = 92.0;
-const TABS: Box2 = Box2::new(12.0, 8.0, 2.0 * TAB_W + 4.0, 28.0);
-const REFRESH: Box2 = Box2::new(WIDTH - 12.0 - 92.0, 8.0, 28.0, 28.0);
-const PIN: Box2 = Box2::new(WIDTH - 12.0 - 60.0, 8.0, 28.0, 28.0);
-const CLOSE: Box2 = Box2::new(WIDTH - 12.0 - 28.0, 8.0, 28.0, 28.0);
+pub const HEADER: f32 = 44.0;
+const TAB_Y: f32 = 8.0;
+const TAB_H: f32 = 28.0;
+const TAB_PAD: f32 = 2.0;
+const TAB_GAP: f32 = 2.0;
+const TAB_ICON: f32 = 14.0;
+const COMPACT_TAB_W: f32 = 34.0;
+const RIGHT_MARGIN: f32 = 12.0;
+const BTN_SIZE: f32 = 28.0;
+const BTN_STEP: f32 = 32.0;
 
-/// The buttons on the right keep their distance from the right edge of a panel that is narrower than `WIDTH`.
-fn right(b: Box2, w: f32) -> Box2 {
-    Box2::new(b.x - (WIDTH - w), b.y, b.w, b.h)
+fn right_buttons(w: f32) -> [(Box2, Part); 4] {
+    let close = Box2::new(w - RIGHT_MARGIN - BTN_SIZE, TAB_Y, BTN_SIZE, BTN_SIZE);
+    let pin = Box2::new(close.x - BTN_STEP, TAB_Y, BTN_SIZE, BTN_SIZE);
+    let settings = Box2::new(pin.x - BTN_STEP, TAB_Y, BTN_SIZE, BTN_SIZE);
+    let refresh = Box2::new(settings.x - BTN_STEP, TAB_Y, BTN_SIZE, BTN_SIZE);
+    [
+        (refresh, Part::Refresh),
+        (settings, Part::Settings),
+        (pin, Part::Pin),
+        (close, Part::Close),
+    ]
 }
 
-fn tab_box(tab: Tab) -> Box2 {
-    let i = if tab == Tab::Calendar { 0.0 } else { 1.0 };
-    Box2::new(TABS.x + 2.0 + i * TAB_W, TABS.y + 2.0, TAB_W, TABS.h - 4.0)
+/// Computed tab layout inside the popup header (logical px).
+#[derive(Clone, Debug)]
+pub struct HeaderTabs {
+    pub strip: Box2,
+    pub tabs: Vec<Box2>,
+    pub compact: bool,
+    pub content_width: f32,
 }
 
-/// The page's place under the header and its line, in device px of the panel. The header is drawn over it: a gap would show.
-/// The pages have opaque grounds of their own: they end above the panel's round corners, which their square ones would cover.
+impl HeaderTabs {
+    pub fn compute(apps: &[AppEntry], panel_w: f32, fonts: Option<&Fonts>, look: Option<&Look>) -> HeaderTabs {
+        let refresh_x = panel_w - RIGHT_MARGIN - BTN_SIZE - 3.0 * BTN_STEP;
+        let max_strip_w = (refresh_x - 12.0 - 12.0).max(38.0);
+        let n = apps.len();
+        if n == 0 {
+            return HeaderTabs { strip: Box2::new(12.0, TAB_Y, 0.0, TAB_H), tabs: vec![], compact: false, content_width: 0.0 };
+        }
+
+        let named_widths: Vec<f32> = apps
+            .iter()
+            .map(|app| {
+                let text_w = match (fonts, look) {
+                    (Some(f), Some(l)) => {
+                        let k = l.text.min(1.25);
+                        f.measure(&app.name, &l.font, Type::new(12.5 * k * 8.0).bold()) / 8.0
+                    }
+                    _ => app.name.chars().count() as f32 * 6.8,
+                };
+                (8.0 + TAB_ICON + 6.0 + text_w.ceil() + 8.0).clamp(68.0, 128.0)
+            })
+            .collect();
+        let named_total: f32 = 2.0 * TAB_PAD + named_widths.iter().sum::<f32>() + (n.saturating_sub(1) as f32) * TAB_GAP;
+
+        let (compact, widths) = if named_total <= max_strip_w {
+            (false, named_widths)
+        } else {
+            let compact_total = 2.0 * TAB_PAD + (n as f32) * COMPACT_TAB_W + (n.saturating_sub(1) as f32) * TAB_GAP;
+            let tab_w = if compact_total <= max_strip_w {
+                COMPACT_TAB_W
+            } else {
+                // Keep comfortable touch target; horizontal scroll handles overflow if very many apps.
+                COMPACT_TAB_W.min(((max_strip_w - 2.0 * TAB_PAD - (n.saturating_sub(1) as f32) * TAB_GAP) / n as f32).max(28.0))
+            };
+            (true, vec![tab_w; n])
+        };
+
+        let content_width = 2.0 * TAB_PAD + widths.iter().sum::<f32>() + (n.saturating_sub(1) as f32) * TAB_GAP;
+        let strip = Box2::new(12.0, TAB_Y, content_width.min(max_strip_w), TAB_H);
+        let mut tabs = Vec::with_capacity(n);
+        let mut x = strip.x + TAB_PAD;
+        for w in widths {
+            tabs.push(Box2::new(x, TAB_Y + TAB_PAD, w, TAB_H - 2.0 * TAB_PAD));
+            x += w + TAB_GAP;
+        }
+        HeaderTabs { strip, tabs, compact, content_width }
+    }
+
+    pub fn max_scroll(&self) -> f32 {
+        (self.content_width - self.strip.w).max(0.0)
+    }
+}
+
+/// The page's place under the header and its line, in device px of the panel.
 pub fn page(size: (u32, u32), scale: f32) -> RECT {
     let foot = (RADIUS * scale).round() as i32;
-    RECT { left: 0, top: header_end(scale), right: size.0 as i32, bottom: size.1 as i32 - foot }
+    RECT { left: 0, top: header_end(scale), right: size.0 as i32, bottom: (size.1 as i32 - foot).max(header_end(scale) + 1) }
 }
 
 fn header_end(scale: f32) -> i32 {
@@ -243,35 +433,47 @@ fn header_end(scale: f32) -> i32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    Tab(Tab),
+    Tab(usize),
     Refresh,
+    Settings,
     Pin,
     Close,
 }
 
 /// The control under a point of the panel, in logical px; `w` is the panel's width.
-pub fn part_at(x: f32, y: f32, w: f32) -> Option<Part> {
-    let tabs = Tab::ALL.into_iter().map(|t| (tab_box(t), Part::Tab(t)));
-    let buttons = [(REFRESH, Part::Refresh), (PIN, Part::Pin), (CLOSE, Part::Close)].map(|(b, p)| (right(b, w), p));
-    tabs.chain(buttons).find(|(b, _)| b.contains(x, y)).map(|(_, p)| p)
+pub fn part_at(x: f32, y: f32, w: f32, tabs: &HeaderTabs, scroll: f32) -> Option<Part> {
+    if tabs.strip.contains(x, y) {
+        let sx = x + scroll.clamp(0.0, tabs.max_scroll());
+        for (i, b) in tabs.tabs.iter().enumerate() {
+            if b.contains(sx, y) {
+                return Some(Part::Tab(i));
+            }
+        }
+    }
+    right_buttons(w).into_iter().find(|(b, _)| b.contains(x, y)).map(|(_, p)| p)
 }
 
 /// What is under the header.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Content<'a> {
-    /// A web page, which has an opaque ground of its own: the wash is only around it.
+    /// A web page (app or Settings): wash is painted only on the header and bottom corner strip.
     Page,
-    /// A sentence while there is no page.
+    /// A centered message while loading or on error.
     Note(&'a str),
 }
 
 pub struct Face<'a> {
-    pub state: State,
+    pub state: &'a State,
+    pub apps: &'a [AppEntry],
+    pub badges: &'a [bool],
+    pub tabs: &'a HeaderTabs,
+    pub tab_scroll: f32,
     pub look: &'a Look,
     pub palette: Palette,
     /// The wash over the glass, or the fill in its place.
     pub ground: Color,
     pub scale: f32,
+    pub at_top: bool,
     pub hover: Option<Part>,
     pub pressed: Option<Part>,
     pub content: Content<'a>,
@@ -287,9 +489,7 @@ impl Pen<'_> {
         self.c.fill(r.scaled(self.f.scale), radius * self.f.scale, c)
     }
 
-    /// `size` is that of the text at 100 %.
     fn text(&self, s: &str, t: Type, r: Box2, c: Color) -> Result<()> {
-        // (the panel's boxes keep their size: past this the text would be cut)
         let k = self.f.look.text.min(1.25);
         self.c.text(s, &self.f.look.font, Type { size: t.size * k * self.f.scale, ..t }, r.scaled(self.f.scale), c)
     }
@@ -298,7 +498,6 @@ impl Pen<'_> {
         self.c.symbol(glyph, size * self.f.scale, r.scaled(self.f.scale), c)
     }
 
-    /// The plate under a control that is pointed at or held down.
     fn plate(&self, part: Part, r: Box2, radius: f32) -> Result<()> {
         let p = &self.f.palette;
         match () {
@@ -313,7 +512,6 @@ pub fn paint(canvas: &mut Canvas, size: (u32, u32), face: &Face) -> Result<()> {
     canvas.render(size, |c| {
         let (w, h) = (size.0 as f32, size.1 as f32);
         let ground = |c: &Canvas| c.fill(Box2::new(0.0, 0.0, w, h), RADIUS * face.scale, face.ground);
-        // (this picture is over the web views: what it paints where a page is would tint the page)
         match face.content {
             Content::Page => {
                 c.clipped(Box2::new(0.0, 0.0, w, header_end(face.scale) as f32), || ground(c))?;
@@ -323,39 +521,98 @@ pub fn paint(canvas: &mut Canvas, size: (u32, u32), face: &Face) -> Result<()> {
             Content::Note(_) => ground(c)?,
         }
         let pen = Pen { c, f: face };
-        header(&pen, w / face.scale)?;
+        header(&pen, w / face.scale, h / face.scale)?;
         match face.content {
             Content::Page => Ok(()),
-            Content::Note(text) => pen.text(text, Type::new(13.0).align(Align::Center).wrap(), Box2::new(60.0, h / face.scale / 2.0 - 10.0, w / face.scale - 120.0, 80.0), face.palette.text_secondary),
+            Content::Note(text) => pen.text(
+                text,
+                Type::new(13.0).align(Align::Center).wrap(),
+                Box2::new(60.0, h / face.scale / 2.0 - 10.0, (w / face.scale - 120.0).max(40.0), 80.0),
+                face.palette.text_secondary,
+            ),
         }
     })
 }
 
-fn header(pen: &Pen, w: f32) -> Result<()> {
+fn header(pen: &Pen, w: f32, h: f32) -> Result<()> {
     let p = &pen.f.palette;
-    pen.fill(TABS, 6.0, fade(p.hover, 0.8))?;
-    for tab in Tab::ALL {
-        let r = tab_box(tab);
-        let on = pen.f.state.tab == tab;
-        if on {
-            pen.fill(r, 4.5, p.hover)?;
-        } else {
-            pen.plate(Part::Tab(tab), r, 4.5)?;
-        }
-        let t = Type::new(12.5).align(Align::Center);
-        pen.text(crate::capsule::name(tab), if on { t.bold() } else { t }, r, if on { p.text } else { p.text_secondary })?;
+    let tabs = pen.f.tabs;
+    let scroll = pen.f.tab_scroll.clamp(0.0, tabs.max_scroll());
+
+    if !tabs.tabs.is_empty() {
+        pen.fill(tabs.strip, 6.0, fade(p.hover, 0.8))?;
+        let s = pen.f.scale;
+        pen.c.clipped(tabs.strip.scaled(s), || {
+            for (i, app) in pen.f.apps.iter().enumerate() {
+                let Some(&raw_r) = tabs.tabs.get(i) else { break };
+                let r = Box2::new(raw_r.x - scroll, raw_r.y, raw_r.w, raw_r.h);
+                if r.x + r.w < tabs.strip.x || r.x > tabs.strip.x + tabs.strip.w {
+                    continue;
+                }
+                let on = pen.f.state.active_app() == Some(app.id.as_str());
+                if on {
+                    pen.fill(r, 4.5, p.hover)?;
+                } else {
+                    pen.plate(Part::Tab(i), r, 4.5)?;
+                }
+                let ink = if on { p.text } else { p.text_secondary };
+                let icon_px = TAB_ICON * s;
+                let iy = (r.y + (r.h - TAB_ICON) / 2.0) * s;
+                if tabs.compact {
+                    let ix = (r.x + (r.w - TAB_ICON) / 2.0) * s;
+                    pen.c.app_icon(&app.icon, ix, iy, icon_px, ink)?;
+                    if pen.f.badges.get(i).copied().unwrap_or(false) {
+                        pen.c.circle(ix + icon_px * 0.92, iy + icon_px * 0.14, 2.7 * s, p.accent)?;
+                    }
+                } else {
+                    let ix = (r.x + 8.0) * s;
+                    pen.c.app_icon(&app.icon, ix, iy, icon_px, ink)?;
+                    if pen.f.badges.get(i).copied().unwrap_or(false) {
+                        pen.c.circle(ix + icon_px * 0.92, iy + icon_px * 0.14, 2.6 * s, p.accent)?;
+                    }
+                    let tx = r.x + 8.0 + TAB_ICON + 6.0;
+                    let text_box = Box2::new(tx, r.y, (r.x + r.w - tx - 6.0).max(1.0), r.h);
+                    let t = Type::new(12.5).align(Align::Left);
+                    pen.text(&app.name, if on { t.bold() } else { t }, text_box, ink)?;
+                }
+            }
+            Ok(())
+        })?;
     }
+
+    let [(refresh, _), (settings, _), (pin, _), (close, _)] = right_buttons(w);
+    let in_settings = pen.f.state.view == View::Settings;
     let pinned = pen.f.state.pinned;
-    let [refresh, pin, close] = [REFRESH, PIN, CLOSE].map(|b| right(b, w));
+
     pen.plate(Part::Refresh, refresh, 5.0)?;
     pen.symbol("\u{E72C}", 13.0, refresh, p.text_secondary)?;
+
+    if in_settings {
+        pen.fill(settings, 5.0, p.pressed)?;
+    }
+    pen.plate(Part::Settings, settings, 5.0)?;
+    pen.symbol("\u{E713}", 13.0, settings, if in_settings { p.accent } else { p.text_secondary })?;
+
     if pinned {
         pen.fill(pin, 5.0, p.pressed)?;
     }
     pen.plate(Part::Pin, pin, 5.0)?;
     pen.symbol(if pinned { "\u{E840}" } else { "\u{E718}" }, 13.0, pin, if pinned { p.accent } else { p.text_secondary })?;
+
     pen.plate(Part::Close, close, 5.0)?;
     pen.symbol("\u{E8BB}", 10.0, close, p.text_secondary)?;
+
+    // Subtle 2-stroke corner resize cue (top-right for bottom Dock, bottom-right for top Dock).
+    let s = pen.f.scale;
+    let cue = fade(p.text_secondary, 0.35);
+    if pen.f.at_top {
+        pen.c.line((w - 8.5) * s, (h - 2.5) * s, (w - 2.5) * s, (h - 8.5) * s, 1.1 * s, cue)?;
+        pen.c.line((w - 5.2) * s, (h - 2.5) * s, (w - 2.5) * s, (h - 5.2) * s, 1.1 * s, cue)?;
+    } else {
+        pen.c.line((w - 8.5) * s, 2.5 * s, (w - 2.5) * s, 8.5 * s, 1.1 * s, cue)?;
+        pen.c.line((w - 5.2) * s, 2.5 * s, (w - 2.5) * s, 5.2 * s, 1.1 * s, cue)?;
+    }
+
     pen.fill(Box2::new(0.0, HEADER, w, 1.0), 0.0, p.divider)
 }
 
@@ -364,32 +621,43 @@ mod tests {
     use super::*;
     use crate::dock;
     use crate::dock::tests::{SCREEN, r};
+    use crate::presets;
 
     #[test]
     fn a_button_opens_switches_and_closes() {
         let mut s = State::default();
-        assert_eq!(s.press(Tab::Calendar), Change::Open);
-        assert_eq!(s.press(Tab::WhatsApp), Change::Redraw);
-        assert!(s.open && s.tab == Tab::WhatsApp);
-        assert_eq!(s.press(Tab::WhatsApp), Change::Close);
+        assert_eq!(s.press_app("calendar"), Change::Open);
+        assert_eq!(s.press_app("whatsapp"), Change::Redraw);
+        assert!(s.open && s.active_app() == Some("whatsapp"));
+        assert_eq!(s.press_app("whatsapp"), Change::Close);
         assert!(!s.open);
-        assert_eq!(s.press(Tab::WhatsApp), Change::Open);
-        assert_eq!(s.show(Tab::WhatsApp), Change::None, "the menu's Open never closes");
+        assert_eq!(s.press_app("whatsapp"), Change::Open);
+        assert_eq!(s.show_app("whatsapp"), Change::None, "the menu's Open never closes");
+    }
+
+    #[test]
+    fn settings_toggle_returns_to_last_active_app() {
+        let mut s = State::new("calendar");
+        s.show_app("whatsapp");
+        assert_eq!(s.toggle_settings(), Change::Redraw);
+        assert_eq!(s.view, View::Settings);
+        assert_eq!(s.toggle_settings(), Change::Redraw);
+        assert_eq!(s.view, View::App("whatsapp".into()));
     }
 
     #[test]
     fn a_click_elsewhere_and_esc_close_it_unless_it_is_pinned() {
         let mut s = State::default();
         assert_eq!(s.dismiss(), Change::None, "nothing is open");
-        s.press(Tab::Calendar);
+        s.press_app("calendar");
         assert_eq!(s.toggle_pin(), Change::Redraw);
         assert_eq!(s.dismiss(), Change::None);
         assert!(s.open);
-        assert_eq!(s.press(Tab::WhatsApp), Change::Redraw);
+        assert_eq!(s.press_app("whatsapp"), Change::Redraw);
         assert_eq!(s.close(), Change::Close, "the close button closes a pinned one too");
         assert!(s.pinned, "the pin stays for the next time");
         assert_eq!(s.toggle_pin(), Change::None);
-        s.press(Tab::Calendar);
+        s.press_app("calendar");
         assert_eq!(s.dismiss(), Change::Close);
         assert_eq!(s.dismiss(), Change::None);
     }
@@ -419,6 +687,49 @@ mod tests {
         let tiny = Screen { monitor: r(0, 0, 800, 600), work: r(0, 0, 800, 552), scale: 1.0 };
         let p = place(&r(12, 552, 108, 600), None, &tiny, false);
         assert_eq!(p, r(0, 0, 800, 544), "and narrower");
+    }
+
+    #[test]
+    fn custom_sizes_and_drag_resize_clamping_work_within_bounds_and_monitor() {
+        let capsule = r(85, 1380, 323, 1440);
+        let p = place_sized(&capsule, None, &SCREEN, false, 520, 650);
+        assert_eq!((dock::width(&p), dock::height(&p)), (650, 813));
+
+        // Dragging beyond max/min and work area clamps cleanly while anchoring bottom-left.
+        let anchor = r(85, 557, 1210, 1370);
+        let too_small = clamp_drag_rect(r(85, 1200, 200, 1370), anchor, &SCREEN.work, 1.25, false);
+        assert_eq!(too_small.left, 85);
+        assert_eq!(too_small.bottom, 1370);
+        assert_eq!(dock::width(&too_small), (MIN_WIDTH as f32 * 1.25).round() as i32);
+        assert_eq!(dock::height(&too_small), (MIN_HEIGHT as f32 * 1.25).round() as i32);
+
+        let too_large = clamp_drag_rect(r(85, -500, 4000, 1370), anchor, &SCREEN.work, 1.25, false);
+        assert_eq!(too_large.left, 85);
+        assert_eq!(too_large.bottom, 1370);
+        assert_eq!(too_large.top, SCREEN.work.top, "clamps cleanly inside monitor work area when MAX_HEIGHT exceeds available height");
+        assert!(too_large.right <= SCREEN.work.right);
+        assert_eq!(dock::width(&too_large), (MAX_WIDTH as f32 * 1.25).round() as i32);
+        assert_eq!(dock::height(&too_large), 1370);
+
+        // On a taller display, MAX_HEIGHT is the binding cap.
+        let tall_work = r(0, 0, 3840, 2100);
+        let tall_anchor = r(85, 1000, 1210, 2000);
+        let capped = clamp_drag_rect(r(85, 0, 3000, 2000), tall_anchor, &tall_work, 1.0, false);
+        assert_eq!((dock::width(&capped), dock::height(&capped)), (MAX_WIDTH, MAX_HEIGHT));
+    }
+
+    #[test]
+    fn resize_hit_test_finds_top_right_edges_without_blocking_close_button() {
+        let (w, h, scale) = (900, 650, 1.0);
+        assert_eq!(hit_test_resize(896, 3, w, h, scale, false), Some(ResizeEdge::TopRight));
+        assert_eq!(hit_test_resize(400, 3, w, h, scale, false), Some(ResizeEdge::Top));
+        assert_eq!(hit_test_resize(896, 300, w, h, scale, false), Some(ResizeEdge::Right));
+        // Close button center (900 - 26 = 874, y = 22) must NOT trigger resize!
+        assert_eq!(hit_test_resize(874, 22, w, h, scale, false), None);
+        // Top dock flips vertical grip to bottom-right.
+        assert_eq!(hit_test_resize(896, 646, w, h, scale, true), Some(ResizeEdge::BottomRight));
+        assert_eq!(hit_test_resize(400, 646, w, h, scale, true), Some(ResizeEdge::Bottom));
+        assert_eq!(hit_test_resize(400, 3, w, h, scale, true), None);
     }
 
     #[test]
@@ -458,17 +769,30 @@ mod tests {
 
     #[test]
     fn a_click_finds_its_control() {
-        assert_eq!(part_at(40.0, 22.0, WIDTH), Some(Part::Tab(Tab::Calendar)));
-        assert_eq!(part_at(150.0, 22.0, WIDTH), Some(Part::Tab(Tab::WhatsApp)));
-        for (w, part) in [(WIDTH, Part::Refresh), (WIDTH, Part::Pin), (WIDTH, Part::Close), (640.0, Part::Close)] {
+        let apps = presets::default_apps();
+        let tabs = HeaderTabs::compute(&apps, WIDTH, None, None);
+        assert!(!tabs.compact);
+        assert_eq!(part_at(tabs.tabs[0].x + 10.0, 22.0, WIDTH, &tabs, 0.0), Some(Part::Tab(0)));
+        assert_eq!(part_at(tabs.tabs[1].x + 10.0, 22.0, WIDTH, &tabs, 0.0), Some(Part::Tab(1)));
+        for (w, part) in [(WIDTH, Part::Refresh), (WIDTH, Part::Settings), (WIDTH, Part::Pin), (WIDTH, Part::Close), (520.0, Part::Close)] {
             let from_right = match part {
-                Part::Refresh => 90.0,
+                Part::Refresh => 122.0,
+                Part::Settings => 90.0,
                 Part::Pin => 58.0,
                 _ => 26.0,
             };
-            assert_eq!(part_at(w - from_right, 22.0, w), Some(part));
+            let t = HeaderTabs::compute(&apps, w, None, None);
+            assert_eq!(part_at(w - from_right, 22.0, w, &t, 0.0), Some(part));
         }
-        assert_eq!(part_at(200.0, 300.0, WIDTH), None);
+        assert_eq!(part_at(200.0, 300.0, WIDTH, &tabs, 0.0), None);
+    }
+
+    #[test]
+    fn header_switches_to_compact_tabs_when_many_apps_fill_narrow_width() {
+        let apps: Vec<AppEntry> = presets::CATALOG.iter().take(8).map(|p| p.to_entry()).collect();
+        let tabs = HeaderTabs::compute(&apps, 480.0, None, None);
+        assert!(tabs.compact, "8 apps at 480px switches to compact icons");
+        assert_eq!(tabs.tabs.len(), 8);
     }
 
     #[test]
@@ -500,12 +824,11 @@ mod tests {
         let composing = Hold { composing: true, ..Hold::default() };
         assert!(!stranger.ends_panel(true, composing), "a press on the candidates");
         assert!(stranger.ends_panel(false, composing), "another window that comes to the front still ends it");
-        // (either web view's browser owns windows: the file dialog, lists, the download list)
         let browsers = [Some(5), Some(7)];
         assert!(of_browser(7, &browsers) && of_browser(5, &[Some(5), None]));
         assert!(!of_browser(9, &browsers) && !of_browser(0, &[None, None]) && !of_browser(0, &[Some(0), None]));
         let mut s = State::default();
-        s.press(Tab::WhatsApp);
+        s.press_app("whatsapp");
         for (pid, ends) in [(7, false), (5, false), (9, true)] {
             let whose = Whose { browser: of_browser(pid, &browsers), ..Whose::default() };
             let change = if whose.ends_panel(true, Hold::default()) { s.dismiss() } else { Change::None };
@@ -513,64 +836,21 @@ mod tests {
         }
     }
 
-    /// The two web views as `main.rs` drives them: the calendar's is made at the start, WhatsApp's at its first opening, and after
-    /// that a switch only shows one and hides the other.
-    #[derive(Debug, Default)]
-    struct Model {
-        made: [u32; 2],
-        shown: [bool; 2],
-        asked: bool,
-    }
-
-    impl Model {
-        fn step(&mut self, s: State, moving: bool) {
-            self.asked |= s.open && s.tab == Tab::WhatsApp;
-            for tab in Tab::ALL {
-                let i = tab.index();
-                if self.made[i] == 0 && (tab == Tab::Calendar || crate::whatsapp::wanted(self.asked, false, false)) {
-                    self.made[i] += 1;
-                }
-                self.shown[i] = visible(tab, s, moving, self.made[i] > 0);
-            }
-        }
-    }
-
     #[test]
     fn a_switch_shows_one_view_and_hides_the_other_and_reloads_neither() {
-        let (mut s, mut m) = (State::default(), Model::default());
-        m.step(s, false);
-        assert_eq!((m.made, m.shown), ([1, 0], [false, false]), "the calendar is made ahead, WhatsApp is not");
-        s.press(Tab::Calendar);
-        m.step(s, true);
-        assert_eq!(m.shown, [true, false]);
-        assert_eq!(s.press(Tab::WhatsApp), Change::Redraw);
-        m.step(s, false);
-        assert_eq!((m.made, m.shown), ([1, 1], [false, true]), "made at its first opening");
-        for _ in 0..5 {
-            s.show(Tab::Calendar);
-            m.step(s, false);
-            assert_eq!(m.shown, [true, false]);
-            s.show(Tab::WhatsApp);
-            m.step(s, false);
-            assert_eq!(m.shown, [false, true]);
-        }
-        assert_eq!(m.made, [1, 1], "switching never makes a view again");
-        s.press(Tab::WhatsApp);
-        m.step(s, true);
-        assert_eq!(m.shown, [false, true], "it stays while the panel leaves");
-        m.step(s, false);
-        assert_eq!(m.shown, [false, false]);
-        s.press(Tab::Calendar);
-        m.step(s, false);
-        assert_eq!((m.made, m.shown), ([1, 1], [true, false]));
-        assert!(!visible(Tab::WhatsApp, State { open: true, tab: Tab::WhatsApp, pinned: false }, false, false), "not before its page is there");
-    }
-
-    #[test]
-    fn tabs_have_indexes() {
-        for tab in Tab::ALL {
-            assert_eq!(Tab::of_index(tab.index()), Some(tab));
-        }
-        assert_eq!(Tab::of_index(2), None);
+        let mut s = State::new("calendar");
+        let cal = View::App("calendar".into());
+        let wa = View::App("whatsapp".into());
+        assert!(!visible(&cal, &s, false, true));
+        s.press_app("calendar");
+        assert!(visible(&cal, &s, true, true));
+        assert!(!visible(&wa, &s, true, true));
+        s.press_app("whatsapp");
+        assert!(!visible(&cal, &s, false, true));
+        assert!(visible(&wa, &s, false, true));
+        assert!(!visible(&wa, &s, false, false), "not before its page is ready");
+        s.press_app("whatsapp");
+        assert!(visible(&wa, &s, true, true), "stays while closing animation runs");
+        assert!(!visible(&wa, &s, false, true));
     }
 }

@@ -1,17 +1,21 @@
-//! Dock Hub: Calendar and WhatsApp beside the RustyFiles Start button. An add-on: a program of its own, with no tray icon.
+//! Dock Hub v2: customizable HyperGlass web-widget dock beside the RustyFiles Start button.
+//! An add-on: a program of its own, with no tray icon.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[allow(dead_code)]
 mod calendar;
 mod capsule;
+mod config;
 mod dock;
 mod glass;
-// (`look::css` told the old calendar page its colours; the live pages only take the tone)
-#[allow(dead_code)]
 mod look;
 mod popup;
+mod presets;
 mod site;
 mod toast;
+mod unread;
 mod webview;
+#[allow(dead_code)]
 mod whatsapp;
 
 use std::cell::RefCell;
@@ -38,11 +42,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use capsule::Buttons;
+use config::{AppConfig, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH};
 use dock::{Anchor, Dock, Screen, Slot, Spot, Tracker, height, width};
 use glass::{Canvas, Fonts, Glass};
 use look::{Look, Reader, Stamp};
-use popup::{Change, Content, Hold, Motion, Part, State, Tab, Whose};
-use site::{Message, Route};
+use popup::{Change, Content, HeaderTabs, Hold, Motion, Part, ResizeEdge, State, View, Whose};
+use site::{Message, Route, SettingsCommand};
+use unread::UnreadMap;
 use webview::Host;
 
 const CAPSULE_CLASS: PCWSTR = w!("RustyDockHub.Capsule");
@@ -59,49 +65,85 @@ const WM_INACTIVE: u32 = WM_APP + 3;
 const WM_DO: u32 = WM_APP + 4;
 /// A page has said something: see `FROM_PAGES`.
 const WM_MAIL: u32 = WM_APP + 5;
-/// A web view is made, or could not be: see `MADE`. The parameter is the tab's index.
+/// An app web view finished initializing: see `MADE_PAGES`.
 const WM_MADE: u32 = WM_APP + 6;
-/// A web view's browser has gone away, or its first page could not be loaded. The parameter is the tab's index.
+/// An app web view crashed or failed its first load: see `LOST_PAGES`.
 const WM_LOST: u32 = WM_APP + 7;
 /// The panel has the keyboard: the page wants it.
 const WM_FOCUS: u32 = WM_APP + 8;
-/// WhatsApp's title has changed; the parameter is the number of unread chats.
-const WM_UNREAD: u32 = WM_APP + 9;
+/// An app's `document.title` changed: see `TITLE_UPDATES`.
+const WM_TITLE: u32 = WM_APP + 9;
 /// A toast has been clicked; the parameter is its number.
 const WM_TOAST: u32 = WM_APP + 10;
-/// A page wants to be seen; the parameter is the tab's index.
+/// An app wants to be seen: see `SUMMON_QUEUE`.
 const WM_SUMMON: u32 = WM_APP + 11;
+/// An app sent a desktop notification: see `NOTIFY_UPDATES`.
+const WM_NOTIFY: u32 = WM_APP + 12;
+/// The Settings web view sent an IPC command: see `FROM_SETTINGS`.
+const WM_SETTINGS_MAIL: u32 = WM_APP + 13;
+/// The Settings web view finished initializing: see `MADE_SETTINGS`.
+const WM_SETTINGS_MADE: u32 = WM_APP + 14;
+/// The Settings web view process failed.
+const WM_SETTINGS_LOST: u32 = WM_APP + 15;
 
-/// For so long after a notification has opened the panel, another window coming to the front does not close it: Windows is
-/// still putting the toast away and may give the front back to the window that had it.
+/// For so long after a notification has opened the panel, another window coming to the front does not close it.
 const SETTLING: Duration = Duration::from_millis(800);
 
 const TICK: usize = 1;
-/// The Dock is moving: look again soon.
 const FOLLOW: usize = 2;
-/// The glass has been asked for and has not drawn yet.
 const GLASS: usize = 3;
 const MOTION: usize = 4;
+
+const CMD_APP_BASE: usize = 100;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
 enum Command {
-    Toggle = 1,
+    Toggle,
     Calendar,
     WhatsApp,
+    Settings,
+    UnloadInactive,
     Pin,
     Refresh,
     Quit,
+    AppIndex(usize),
 }
 
 impl Command {
-    fn from(n: usize) -> Option<Command> {
-        [Command::Toggle, Command::Calendar, Command::WhatsApp, Command::Pin, Command::Refresh, Command::Quit].into_iter().find(|c| *c as usize == n)
+    fn to_raw(self) -> usize {
+        match self {
+            Command::Toggle => 1,
+            Command::Calendar => 2,
+            Command::WhatsApp => 3,
+            Command::Settings => 4,
+            Command::UnloadInactive => 5,
+            Command::Pin => 6,
+            Command::Refresh => 7,
+            Command::Quit => 8,
+            Command::AppIndex(i) => CMD_APP_BASE + i,
+        }
+    }
+
+    fn from_raw(n: usize) -> Option<Command> {
+        match n {
+            1 => Some(Command::Toggle),
+            2 => Some(Command::Calendar),
+            3 => Some(Command::WhatsApp),
+            4 => Some(Command::Settings),
+            5 => Some(Command::UnloadInactive),
+            6 => Some(Command::Pin),
+            7 => Some(Command::Refresh),
+            8 => Some(Command::Quit),
+            k if k >= CMD_APP_BASE => Some(Command::AppIndex(k - CMD_APP_BASE)),
+            _ => None,
+        }
     }
 
     fn of_args(args: impl Iterator<Item = String>) -> Option<Command> {
         args.filter_map(|a| match a.as_str() {
             "--calendar" => Some(Command::Calendar),
             "--whatsapp" => Some(Command::WhatsApp),
+            "--settings" => Some(Command::Settings),
             "--quit" => Some(Command::Quit),
             _ => None,
         })
@@ -135,7 +177,6 @@ impl Pane {
         self.canvas.as_mut()
     }
 
-    /// Takes the outcome of a painting. The graphics device can go away: the next one is drawn by a new one.
     fn drawn(&mut self, result: Result<()>, running: bool) {
         self.painted = result.is_ok().then_some(running);
         if result.is_err() {
@@ -149,91 +190,87 @@ impl Pane {
     }
 }
 
-/// A tab's page, in a web view of its own. The calendar's is made soon after the start, WhatsApp's when it is wanted
-/// (`whatsapp::wanted`); both stay.
+/// One WebView2 instance (an app tab or the Settings view).
 #[derive(Default)]
 struct Page {
     host: Option<Host>,
     starting: bool,
-    /// The page has loaded and listens.
     ready: bool,
-    /// An input method is composing in it.
     composing: bool,
-    /// Its file picker is open.
     picking: bool,
     failures: u32,
-    /// Not before then, after a failure.
     again: Option<Instant>,
 }
 
 struct App {
     capsule: Pane,
     popup: Pane,
+    config: AppConfig,
     reader: Reader,
     stamp: Stamp,
     look: Look,
-    /// The glass failed: plain fills until the look changes or the user asks for a refresh.
     no_glass: bool,
-    /// The light glass with dark text.
     light: bool,
     named: Buttons,
 
     screen: Screen,
     tracker: Tracker,
-    /// The Dock process whose windows are watched.
     hook: Option<(u32, HWINEVENTHOOK)>,
     slot: Option<Slot>,
     shown: bool,
     pointer: bool,
-    hover: Option<Tab>,
-    pressed: Option<Tab>,
+    hover: Option<usize>,
+    pressed: Option<usize>,
 
     state: State,
     motion: Motion,
-    /// The panel is up but waits for its glass since then.
     waiting: Option<Instant>,
-    /// Where the panel rests when it is open.
     rest: RECT,
+    resizing: bool,
+    drag_anchor: RECT,
+    header_tabs: HeaderTabs,
+    tab_scroll: f32,
     part_hover: Option<Part>,
     part_pressed: Option<Part>,
-    /// The window that had the keyboard before the panel.
     before: HWND,
     mouse: Option<HHOOK>,
     webview: Option<String>,
-    /// By `Tab::index`.
-    pages: [Page; 2],
+
+    /// Lazily spawned app WebView2s keyed by `app.id`.
+    pages: HashMap<String, Page>,
+    /// Transparent offline Settings WebView2.
+    settings: Page,
     demo: bool,
-    /// The WhatsApp tab has been opened since the start.
-    asked_whatsapp: bool,
-    /// WhatsApp had been opened on this PC before the start.
-    used_whatsapp: bool,
-    unread: u32,
-    /// Until then another window coming to the front leaves the panel: see `SETTLING`.
+    unread: UnreadMap,
     settling: Option<Instant>,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    static MADE: RefCell<[Option<Result<Host>>; 2]> = const { RefCell::new([None, None]) };
+    static MADE_PAGES: RefCell<VecDeque<(String, Result<Host>)>> = const { RefCell::new(VecDeque::new()) };
+    static MADE_SETTINGS: RefCell<Option<Result<Host>>> = const { RefCell::new(None) };
 }
 
-/// It waits here because a page can speak while the app is at work.
-static FROM_PAGES: Mutex<VecDeque<(Tab, String)>> = Mutex::new(VecDeque::new());
+static FROM_PAGES: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+static FROM_SETTINGS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static LOST_PAGES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static TITLE_UPDATES: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+static NOTIFY_UPDATES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static SUMMON_QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
-fn put<T>(mail: &Mutex<VecDeque<T>>, item: T) {
-    mail.lock().unwrap_or_else(|p| p.into_inner()).push_back(item);
-    post(WM_MAIL, 0, 0);
+fn enqueue<T>(queue: &Mutex<VecDeque<T>>, item: T, msg: u32) {
+    queue.lock().unwrap_or_else(|p| p.into_inner()).push_back(item);
+    post(msg, 0, 0);
 }
 
-fn next<T>(mail: &Mutex<VecDeque<T>>) -> Option<T> {
-    mail.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
+fn dequeue<T>(queue: &Mutex<VecDeque<T>>) -> Option<T> {
+    queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
 }
 
 /// The capsule's window, for the hooks.
 static CAPSULE: AtomicIsize = AtomicIsize::new(0);
 static DOCK_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Runs `f` on the app. A message that arrives while the app is at work is left out: the next tick looks at everything again.
 fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
@@ -251,7 +288,6 @@ fn main() -> Result<()> {
             return Ok(());
         }
         let command = Command::of_args(std::env::args().skip(1));
-        // (held until the process ends)
         let _mutex = CreateMutexW(None, false, MUTEX)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             tell_running(command.unwrap_or(Command::Toggle));
@@ -263,27 +299,36 @@ fn main() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         toast::register();
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = WNDCLASSW { lpfnWndProc: Some(capsule_proc), hInstance: instance, lpszClassName: CAPSULE_CLASS, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(capsule_proc),
+            hInstance: instance,
+            lpszClassName: CAPSULE_CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        };
         RegisterClassW(&class);
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(popup_proc), lpszClassName: POPUP_CLASS, ..class });
         let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let capsule = CreateWindowExW(ex | WS_EX_NOACTIVATE, CAPSULE_CLASS, w!("Dock Hub"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?;
-        // (the panel is an ordinary window that takes the keyboard. It must not have WS_CLIPCHILDREN: that cuts the glass out where the
-        // web view is, and the windows behind would show through it unblurred)
         let popup = CreateWindowExW(ex, POPUP_CLASS, w!("Dock Hub"), WS_POPUP, 0, 0, 1, 1, Some(capsule), None, Some(instance), None)?;
         CAPSULE.store(capsule.0 as isize, Ordering::Relaxed);
 
         let Some(screen) = dock::screen() else { return Err(Error::from_thread()) };
+        let demo = std::env::args().any(|a| a == "--demo");
+        let config = if demo { AppConfig::default() } else { AppConfig::load() };
         let mut reader = Reader::default();
         let stamp = look::stamp();
         let look = reader.read(stamp);
-        let named = Buttons::named(&Fonts::new()?, &look);
-        let demo = std::env::args().any(|a| a == "--demo");
-        let used_whatsapp = site::data_dir("whatsapp", false).is_some_and(|d| d.exists());
+        let fonts = Fonts::new()?;
+        let named = Buttons::named(&config.apps, &fonts, &look);
+        let first_id = config.first_id();
+        let header_tabs = HeaderTabs::compute(&config.apps, config.default_width as f32, Some(&fonts), Some(&look));
+
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 capsule: Pane::new(capsule),
                 popup: Pane::new(popup),
+                config,
                 light: !look.dark,
                 reader,
                 stamp,
@@ -298,27 +343,30 @@ fn main() -> Result<()> {
                 pointer: false,
                 hover: None,
                 pressed: None,
-                state: State::default(),
+                state: State::new(first_id),
                 motion: Motion::shut(Instant::now()),
                 waiting: None,
                 rest: RECT::default(),
+                resizing: false,
+                drag_anchor: RECT::default(),
+                header_tabs,
+                tab_scroll: 0.0,
                 part_hover: None,
                 part_pressed: None,
                 before: HWND::default(),
                 mouse: None,
                 webview: webview_version(),
-                pages: Default::default(),
+                pages: HashMap::new(),
+                settings: Page::default(),
                 demo,
-                asked_whatsapp: false,
-                used_whatsapp,
-                unread: 0,
+                unread: UnreadMap::default(),
                 settling: None,
             });
         });
         with(App::follow);
         SetTimer(Some(capsule), TICK, 500, None);
         if let Some(c) = command {
-            post(WM_DO, c as usize, 0);
+            post(WM_DO, c.to_raw(), 0);
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -329,7 +377,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Gives a command to the copy that runs already. This process was started by the user, so it may hand on the right to come forward.
 fn tell_running(command: Command) {
     for _ in 0..40 {
         if let Ok(h) = unsafe { FindWindowW(CAPSULE_CLASS, None) } {
@@ -337,11 +384,10 @@ fn tell_running(command: Command) {
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);
-                let _ = PostMessageW(Some(h), WM_DO, WPARAM(command as usize), LPARAM(0));
+                let _ = PostMessageW(Some(h), WM_DO, WPARAM(command.to_raw()), LPARAM(0));
             }
             return;
         }
-        // (it has only just been started)
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -349,7 +395,35 @@ fn tell_running(command: Command) {
 impl App {
     // ---- The Dock and the capsule
 
-    /// Looks at the Dock again and puts the capsule where it belongs.
+    fn current_badges(&self) -> Vec<bool> {
+        let mode = self.config.unread_badge_mode;
+        self.config
+            .apps
+            .iter()
+            .map(|app| self.unread.show_dot(&app.id, mode, app.show_badge))
+            .collect()
+    }
+
+    fn capsule_buttons(&self, slot: Slot) -> Buttons {
+        if slot.compact {
+            Buttons::compact(self.config.apps.len())
+        } else {
+            self.named.clone()
+        }
+    }
+
+    fn rebuild_layout_metrics(&mut self) {
+        if let Ok(fonts) = Fonts::new() {
+            self.named = Buttons::named(&self.config.apps, &fonts, &self.look);
+            let panel_w = (self.popup.size().0 as f32 / self.screen.scale).max(MIN_WIDTH as f32);
+            self.header_tabs = HeaderTabs::compute(&self.config.apps, panel_w, Some(&fonts), Some(&self.look));
+        } else {
+            let panel_w = (self.popup.size().0 as f32 / self.screen.scale).max(MIN_WIDTH as f32);
+            self.header_tabs = HeaderTabs::compute(&self.config.apps, panel_w, None, None);
+        }
+        self.tab_scroll = self.tab_scroll.clamp(0.0, self.header_tabs.max_scroll());
+    }
+
     fn follow(&mut self) {
         let Some(screen) = dock::screen() else { return };
         self.screen = screen;
@@ -357,13 +431,14 @@ impl App {
         let anchor = self.tracker.step(found, |h| dock::fate(h, &screen), Instant::now());
         self.watch();
         let full = self.named.width();
+        let count = self.config.apps.len();
+        let density = self.config.pill_density;
         let slot = match &anchor {
-            Anchor::Dock(d) => Some(dock::place(d, &screen, full, capsule::COMPACT_WIDTH)),
-            Anchor::Free if !fullscreen(&screen) => Some(dock::place_free(&screen, full)),
+            Anchor::Dock(d) => Some(capsule::place_dock(d, &screen, full, count, density)),
+            Anchor::Free if !fullscreen(&screen) => Some(capsule::place_free(&screen, full, count, density)),
             _ => None,
         };
         let Some(slot) = slot else {
-            // A Dock that hides itself does not take the capsule from under the pointer, nor the panel from its user.
             if !self.pointer && !self.state.open && self.motion.done() {
                 self.hide_capsule();
             }
@@ -376,19 +451,17 @@ impl App {
         };
         self.show_capsule(slot, backdrop);
         unsafe {
-            // An island that grows changes its shape without an event: look again until it rests.
             if moved {
                 SetTimer(Some(self.capsule.hwnd), FOLLOW, 33, None);
             } else {
                 let _ = KillTimer(Some(self.capsule.hwnd), FOLLOW);
             }
         }
-        if self.state.open {
+        if self.state.open && !self.resizing {
             self.place_popup();
         }
     }
 
-    /// Hears at once when the Dock shows, hides or moves; the tick is the net under it.
     fn watch(&mut self) {
         let pid = self.tracker.dock().map(|d| d.left.pid);
         if self.hook.map(|h| h.0) == pid {
@@ -430,7 +503,6 @@ impl App {
             self.cut_capsule();
             self.paint_capsule();
         }
-        // On the Dock's one bar the capsule has no glass of its own, like the islands.
         self.capsule.glass.set_opacity(if backdrop.is_some() { 0.0 } else { 1.0 });
         if !self.shown {
             let _ = unsafe { ShowWindow(self.capsule.hwnd, SW_SHOWNOACTIVATE) };
@@ -460,15 +532,23 @@ impl App {
         let Some(slot) = self.slot else { return };
         let running = self.capsule.glass.running();
         let palette = self.look.capsule(!self.light);
+        let buttons = self.capsule_buttons(slot);
+        let badges = self.current_badges();
+        let active = if self.state.open {
+            self.state.active_app().and_then(|id| self.config.app_index(id))
+        } else {
+            None
+        };
         let face = capsule::Face {
-            buttons: if slot.compact { Buttons::COMPACT } else { self.named },
+            apps: &self.config.apps,
+            buttons: &buttons,
             look: &self.look,
             palette,
             fill: (!running).then_some(palette.solid),
             hover: self.hover,
             pressed: self.pressed,
-            active: self.state.open.then_some(self.state.tab),
-            unread: self.unread,
+            active,
+            badges: &badges,
         };
         let size = self.capsule.size();
         let Some(canvas) = self.capsule.canvas(&self.popup) else { return };
@@ -476,12 +556,10 @@ impl App {
         let lost = result.is_err();
         self.capsule.drawn(result, running);
         if lost {
-            // (they share the device)
             self.popup.forget_canvas();
         }
     }
 
-    /// Draws again what was drawn for a glass that has come or gone since, until every glass has settled.
     fn glass_frame(&mut self) {
         let states = [self.capsule.glass.state(), self.popup.glass.state()];
         if states.iter().any(|s| matches!(s, GlassState::Failed(_))) && !self.no_glass {
@@ -494,6 +572,7 @@ impl App {
         }
         if self.state.open && self.popup.painted != Some(self.popup.glass.running()) {
             self.paint_popup();
+            self.push_settings_state(None);
         }
         if !states.contains(&GlassState::Starting) {
             let _ = unsafe { KillTimer(Some(self.capsule.hwnd), GLASS) };
@@ -517,12 +596,11 @@ impl App {
             }
         }
         self.glass_frame();
-        self.follow();
-        // (made ahead of the first click, which would have to wait for it)
+        if !self.resizing {
+            self.follow();
+        }
         if self.shown {
             self.popup.canvas(&self.capsule);
-            self.make_page(Tab::Calendar);
-            self.make_page(Tab::WhatsApp);
         }
         if self.state.open && self.popup.painted.is_none() {
             self.paint_popup();
@@ -533,9 +611,7 @@ impl App {
         self.look = self.reader.read(self.stamp);
         self.light = !self.look.dark;
         self.no_glass = false;
-        if let Ok(fonts) = Fonts::new() {
-            self.named = Buttons::named(&fonts, &self.look);
-        }
+        self.rebuild_layout_metrics();
         self.repaint_all();
     }
 
@@ -544,36 +620,95 @@ impl App {
         if self.state.open {
             self.cut_popup();
             self.paint_popup();
+            self.push_settings_state(None);
         }
     }
 
-    fn set_hover(&mut self, tab: Option<Tab>) {
-        if tab != self.hover {
-            self.hover = tab;
+    fn set_hover(&mut self, idx: Option<usize>) {
+        if idx != self.hover {
+            self.hover = idx;
             self.paint_capsule();
         }
     }
 
-    fn capsule_button(&self, x: i32) -> Option<Tab> {
+    fn capsule_button(&self, x: i32) -> Option<usize> {
         let slot = self.slot?;
-        let buttons = if slot.compact { Buttons::COMPACT } else { self.named };
-        Some(buttons.at(x as f32 / slot.unit))
+        let buttons = self.capsule_buttons(slot);
+        let idx = buttons.at(x as f32 / slot.unit);
+        (idx < self.config.apps.len()).then_some(idx)
+    }
+
+    // ---- Unread badge syncing
+
+    fn visible_app_id(&self) -> Option<String> {
+        if self.state.open {
+            self.state.active_app().map(str::to_string)
+        } else {
+            None
+        }
+    }
+
+    fn is_app_visible(&self, id: &str) -> bool {
+        self.state.open && self.state.active_app() == Some(id)
+    }
+
+    fn sync_title_of(&self, id: &str) -> Option<String> {
+        self.pages.get(id).and_then(|p| p.host.as_ref()).and_then(Host::document_title)
+    }
+
+    fn sync_unread_transition(&mut self, prev: Option<String>, next: Option<String>) {
+        if prev == next {
+            return;
+        }
+        if let Some(id) = prev {
+            let title = self.sync_title_of(&id);
+            self.unread.on_hidden(&id, title.as_deref());
+        }
+        if let Some(id) = next {
+            let title = self.sync_title_of(&id);
+            self.unread.on_viewed(&id, title.as_deref());
+        }
+    }
+
+    fn on_title_update(&mut self, app_id: &str, title: &str) {
+        let vis = self.is_app_visible(app_id);
+        self.unread.on_title(app_id, title, vis);
+        self.paint_capsule();
+        if self.state.open {
+            self.paint_popup();
+        }
+    }
+
+    fn on_notify_activity(&mut self, app_id: &str) {
+        let vis = self.is_app_visible(app_id);
+        self.unread.on_notification(app_id, vis);
+        self.paint_capsule();
+        if self.state.open {
+            self.paint_popup();
+        }
     }
 
     // ---- The panel
 
-    fn act(&mut self, change: Change) {
+    fn act(&mut self, change: Change, prev_visible: Option<String>) {
         if change != Change::None {
-            site::log(|| format!("panel {change:?}, tab {:?}", self.state.tab));
+            site::log(|| format!("panel {change:?}, view {:?}", self.state.view));
         }
+        let now_visible = self.visible_app_id();
+        self.sync_unread_transition(prev_visible, now_visible);
+
         match change {
             Change::None => {}
             Change::Open => self.open_popup(),
             Change::Redraw => {
                 self.visit();
+                self.place_popup();
                 self.place_page();
                 self.paint_popup();
                 self.focus_page();
+                if self.state.view == View::Settings {
+                    self.push_settings_state(None);
+                }
             }
             Change::Close => self.close_popup(),
         }
@@ -582,14 +717,16 @@ impl App {
     }
 
     fn place_popup(&mut self) {
-        let apps = self.tracker.dock().and_then(|d| d.next).map(|n| n.glass);
+        let apps_island = self.tracker.dock().and_then(|d| d.next).map(|n| n.glass);
         let at_top = self.tracker.dock().is_some_and(|d| d.at_top);
-        let rest = popup::place(&self.capsule.rect, apps.as_ref(), &self.screen, at_top);
+        let (target_w, target_h) = self.config.size_for(self.state.active_app());
+        let rest = popup::place_sized(&self.capsule.rect, apps_island.as_ref(), &self.screen, at_top, target_w, target_h);
         if rest != self.rest {
             let sized = (width(&rest), height(&rest)) != (width(&self.rest), height(&self.rest));
             self.rest = rest;
             self.move_popup();
             if sized {
+                self.rebuild_layout_metrics();
                 self.place_page();
                 self.cut_popup();
                 self.paint_popup();
@@ -597,7 +734,6 @@ impl App {
         }
     }
 
-    /// Puts the panel where its motion has it.
     fn move_popup(&mut self) {
         let up = !self.tracker.dock().is_some_and(|d| d.at_top);
         let offset = self.motion.offset(self.screen.scale) * if up { 1 } else { -1 };
@@ -613,162 +749,364 @@ impl App {
         }
     }
 
-    // ---- The pages in the panel
+    // ---- Pages (lazy app WebView2s + Settings WebView2)
 
-    /// The open panel shows a tab: its web view is made now if there is none, also after it has given up.
     fn visit(&mut self) {
-        let tab = self.state.tab;
-        self.asked_whatsapp |= tab == Tab::WhatsApp;
-        let p = &mut self.pages[tab.index()];
-        if p.host.is_none() && !p.starting {
-            (p.failures, p.again) = (0, None);
-            self.make_page(tab);
+        match self.state.view.clone() {
+            View::App(id) => {
+                let needs = self.pages.get(&id).is_none_or(|p| p.host.is_none() && !p.starting);
+                if needs {
+                    let p = self.pages.entry(id.clone()).or_default();
+                    (p.failures, p.again) = (0, None);
+                    self.make_app_page(&id);
+                }
+            }
+            View::Settings => {
+                if self.settings.host.is_none() && !self.settings.starting {
+                    (self.settings.failures, self.settings.again) = (0, None);
+                    self.make_settings_page();
+                }
+            }
         }
     }
 
-    /// Makes a tab's web view if it is wanted, or makes it again some time after it failed.
-    fn make_page(&mut self, tab: Tab) {
-        if tab == Tab::WhatsApp && !whatsapp::wanted(self.asked_whatsapp, self.used_whatsapp, self.demo) {
+    fn make_app_page(&mut self, id: &str) {
+        let Some(app) = self.config.app(id).cloned() else { return };
+        if self.webview.is_none() {
             return;
         }
-        let i = tab.index();
-        let p = &self.pages[i];
-        if p.host.is_some() || p.starting || p.failures > 5 || p.again.is_some_and(|t| Instant::now() < t) || self.webview.is_none() {
+        let entry = self.pages.entry(app.id.clone()).or_default();
+        if entry.host.is_some() || entry.starting || entry.failures > 5 || entry.again.is_some_and(|t| Instant::now() < t) {
             return;
         }
-        let (name, url, demo): (&str, &str, &str) = match tab {
-            Tab::Calendar => ("calendar", calendar::URL, calendar::DEMO),
-            Tab::WhatsApp => ("whatsapp", whatsapp::URL, whatsapp::DEMO),
-        };
-        let lost = move || post(WM_LOST, i, 0);
-        let mut events = webview::Events::new(Box::new(move |m| put(&FROM_PAGES, (tab, m))), Box::new(lost));
-        events.own = Some(Box::new(move |url| match tab {
-            Tab::Calendar => calendar::route(url) == Route::Inside,
-            Tab::WhatsApp => whatsapp::route(url) == Route::Inside,
+        let app_id = app.id.clone();
+        let lost_id = app_id.clone();
+        let lost_cb = move || enqueue(&LOST_PAGES, lost_id.clone(), WM_LOST);
+        let msg_id = app_id.clone();
+        let mut events = webview::Events::new(
+            Box::new(move |m| enqueue(&FROM_PAGES, (msg_id.clone(), m), WM_MAIL)),
+            Box::new(lost_cb.clone()),
+        );
+        let own_app = app.clone();
+        events.own = Some(Box::new(move |url| presets::route_app(&own_app, url) == Route::Inside));
+        let leave_app = app.clone();
+        events.leave = Some(Box::new(move |url| {
+            let to = presets::route_app(&leave_app, url);
+            if to == Route::Browser {
+                site::open_in_browser(url);
+            }
+            to == Route::Inside
         }));
-        match tab {
-            Tab::Calendar => {
-                events.leave = Some(links(calendar::route));
-                events.window = Some(windows(calendar::route, calendar::is_app, tab));
-                events.allow = Some(Box::new(calendar::permission));
+        let win_app = app.clone();
+        let win_id = app_id.clone();
+        events.window = Some(Box::new(move |url| {
+            if presets::is_app_url(&win_app, url) {
+                enqueue(&SUMMON_QUEUE, win_id.clone(), WM_SUMMON);
             }
-            Tab::WhatsApp => {
-                events.leave = Some(links(whatsapp::route));
-                events.window = Some(windows(whatsapp::new_window, whatsapp::is_app, tab));
-                events.allow = Some(Box::new(whatsapp::permission));
-                events.title = Some(Box::new(|title| post(WM_UNREAD, whatsapp::unread(&title) as usize, 0)));
+            let to = presets::new_window_app(&win_app, url);
+            if to == Route::Browser {
+                site::open_in_browser(url);
             }
-        }
+            to == Route::Inside
+        }));
+        let perm_app = app.clone();
+        events.allow = Some(Box::new(move |url, kind| presets::permission_app(&perm_app, url, kind)));
+        let title_id = app_id.clone();
+        events.title = Some(Box::new(move |title| enqueue(&TITLE_UPDATES, (title_id.clone(), title), WM_TITLE)));
+        let notify_id = app_id.clone();
+        let initial_notify_enabled = app.notifications;
         events.notify = Some(Box::new(move |notification| {
-            let shown = toast::show(tab, notification, |id| post(WM_TOAST, id as usize, 0));
-            site::log(|| format!("{tab:?} notification, toast {}", if shown.is_ok() { "shown" } else { "failed" }));
+            let enabled = with(|a| a.config.app(&notify_id).is_some_and(|e| e.notifications)).unwrap_or(initial_notify_enabled);
+            if !enabled {
+                return true; // swallow silently when notifications are disabled for this app
+            }
+            enqueue(&NOTIFY_UPDATES, notify_id.clone(), WM_NOTIFY);
+            let shown = toast::show(notify_id.clone(), notification, |tid| post(WM_TOAST, tid as usize, 0));
+            site::log(|| format!("{notify_id} notification, toast {}", if shown.is_ok() { "shown" } else { "failed" }));
             shown.is_ok()
         }));
-        events.failed = Some(Box::new(lost));
-        let load = if self.demo { webview::Load::Html(demo) } else { webview::Load::Url(url) };
-        let options = webview::Options { load, script: Some(site::SCRIPT), menus: true, zoom: 1.0 };
-        let Some(data) = site::data_dir(name, self.demo) else { return };
-        let done = move |made| {
-            MADE.with(|m| m.borrow_mut()[i] = Some(made));
-            post(WM_MADE, i, 0);
+        events.failed = Some(Box::new(lost_cb));
+
+        let load = if self.demo && app.id == "calendar" {
+            webview::Load::Html(calendar::DEMO.to_string())
+        } else if self.demo && app.id == "whatsapp" {
+            webview::Load::Html(whatsapp::DEMO.to_string())
+        } else {
+            webview::Load::Url(app.url.clone())
         };
-        self.pages[i].starting = true;
+        let options = webview::Options { load, script: Some(site::SCRIPT), menus: true, zoom: 1.0 };
+        let Some(data) = site::data_dir(&app.id, self.demo) else { return };
+        let done_id = app_id.clone();
+        let done = move |made| {
+            MADE_PAGES.with(|m| m.borrow_mut().push_back((done_id, made)));
+            post(WM_MADE, 0, 0);
+        };
+        self.pages.entry(app_id.clone()).or_default().starting = true;
         if webview::start(self.popup.hwnd, &data, &self.look.locale, options, events, done).is_err() {
-            self.page_lost(tab);
+            self.page_lost(&app_id);
         }
     }
 
-    fn page_made(&mut self, tab: Tab, made: Result<Host>) {
-        self.pages[tab.index()].starting = false;
+    fn make_settings_page(&mut self) {
+        if self.settings.host.is_some() || self.settings.starting || self.webview.is_none() {
+            return;
+        }
+        let mut events = webview::Events::new(
+            Box::new(|m| enqueue(&FROM_SETTINGS, m, WM_SETTINGS_MAIL)),
+            Box::new(|| post(WM_SETTINGS_LOST, 0, 0)),
+        );
+        events.leave = Some(Box::new(|_| false));
+        events.window = Some(Box::new(|_| false));
+        events.failed = Some(Box::new(|| post(WM_SETTINGS_LOST, 0, 0)));
+        let options = webview::Options { load: webview::Load::Html(site::SETTINGS_HTML.to_string()), script: None, menus: false, zoom: 1.0 };
+        let Some(data) = site::data_dir("settings", self.demo) else { return };
+        self.settings.starting = true;
+        if webview::start(self.popup.hwnd, &data, &self.look.locale, options, events, |made| {
+            MADE_SETTINGS.with(|m| *m.borrow_mut() = Some(made));
+            post(WM_SETTINGS_MADE, 0, 0);
+        })
+        .is_err()
+        {
+            self.settings_lost();
+        }
+    }
+
+    fn page_made(&mut self, id: String, made: Result<Host>) {
+        // If the app was deleted while its WebView2 was initializing, drop the host immediately.
+        if self.config.app(&id).is_none() {
+            self.pages.remove(&id);
+            return;
+        }
+        let p = self.pages.entry(id.clone()).or_default();
+        p.starting = false;
         match made {
             Ok(host) => {
                 host.scheme(!self.light);
-                site::log(|| format!("{tab:?} web view made"));
-                self.pages[tab.index()].host = Some(host);
+                site::log(|| format!("{id} web view made"));
+                p.host = Some(host);
+                self.push_settings_state(None);
             }
-            Err(_) => self.page_lost(tab),
+            Err(_) => self.page_lost(&id),
         }
     }
 
-    fn page_lost(&mut self, tab: Tab) {
-        site::log(|| format!("{tab:?} page lost"));
-        let failures = self.pages[tab.index()].failures + 1;
-        self.pages[tab.index()] = Page { failures, again: Some(Instant::now() + Duration::from_secs(2 << failures.min(6))), ..Page::default() };
-        if tab == Tab::WhatsApp {
-            self.set_unread(0);
-        }
+    fn page_lost(&mut self, id: &str) {
+        site::log(|| format!("{id} page lost"));
+        let failures = self.pages.get(id).map_or(0, |p| p.failures) + 1;
+        self.pages.insert(
+            id.to_string(),
+            Page { failures, again: Some(Instant::now() + Duration::from_secs(2 << failures.min(6))), ..Page::default() },
+        );
+        self.unread.clear(id);
+        self.paint_capsule();
         if self.state.open {
             self.paint_popup();
             self.focus_page();
         }
+        self.push_settings_state(None);
     }
 
-    /// The header's refresh button: the tab's web view is made anew, which also leads it back to its start page.
-    fn reload(&mut self) {
-        let tab = self.state.tab;
-        self.pages[tab.index()] = Page::default();
-        if tab == Tab::WhatsApp {
-            self.set_unread(0);
+    fn settings_made(&mut self, made: Result<Host>) {
+        self.settings.starting = false;
+        match made {
+            Ok(host) => {
+                host.scheme(!self.light);
+                self.settings.host = Some(host);
+            }
+            Err(_) => self.settings_lost(),
         }
-        self.make_page(tab);
-        self.paint_popup();
-        self.focus_page();
     }
 
-    /// A document has loaded in a tab's page.
-    fn page_ready(&mut self, tab: Tab) {
-        let p = &mut self.pages[tab.index()];
-        site::log(|| format!("{tab:?} ready, host {}", p.host.is_some()));
+    fn settings_lost(&mut self) {
+        let failures = self.settings.failures + 1;
+        self.settings = Page { failures, again: Some(Instant::now() + Duration::from_secs(2)), ..Page::default() };
+        if self.state.open && self.state.view == View::Settings {
+            self.paint_popup();
+        }
+    }
+
+    fn reload(&mut self) {
+        match self.state.view.clone() {
+            View::App(id) => {
+                self.pages.remove(&id);
+                self.unread.clear(&id);
+                self.make_app_page(&id);
+                self.paint_capsule();
+                self.paint_popup();
+                self.focus_page();
+                self.push_settings_state(None);
+            }
+            View::Settings => {
+                self.read_look();
+                self.push_settings_state(None);
+            }
+        }
+    }
+
+    fn unload_inactive_tabs(&mut self) {
+        let keep = self.visible_app_id();
+        let drop_ids: Vec<String> = self
+            .pages
+            .keys()
+            .filter(|id| keep.as_deref() != Some(id.as_str()))
+            .cloned()
+            .collect();
+        for id in drop_ids {
+            self.pages.remove(&id);
+            self.unread.clear(&id);
+        }
+        self.paint_capsule();
+        if self.state.open {
+            self.paint_popup();
+        }
+        self.push_settings_state(None);
+    }
+
+    fn unload_tab(&mut self, id: &str) {
+        self.pages.remove(id);
+        self.unread.clear(id);
+        self.paint_capsule();
+        if self.state.open {
+            self.paint_popup();
+        }
+        self.push_settings_state(None);
+    }
+
+    fn page_ready(&mut self, id: &str) {
+        let Some(p) = self.pages.get_mut(id) else { return };
+        site::log(|| format!("{id} ready, host {}", p.host.is_some()));
         if p.host.is_none() {
             return;
         }
         (p.ready, p.composing, p.picking) = (true, false, false);
-        // (a page starts out visible)
-        self.tell(tab, &fade_to(self.state.open, 0));
+        let title = p.host.as_ref().and_then(Host::document_title);
+        if let Some(t) = title.as_deref() {
+            let vis = self.is_app_visible(id);
+            self.unread.on_title(id, t, vis);
+        }
+        self.tell_app(id, &fade_to(self.state.open, 0));
         self.place_page();
-        if self.state.open && self.state.tab == tab {
+        self.paint_capsule();
+        if self.state.open && self.state.active_app() == Some(id) {
             self.paint_popup();
             self.focus_page();
         }
     }
 
-    /// Shows the page of the tab the panel has open, and hides the other one.
+    fn settings_ready(&mut self) {
+        if self.settings.host.is_none() {
+            return;
+        }
+        self.settings.ready = true;
+        self.tell_settings(&fade_to(self.state.open, 0));
+        self.push_settings_state(None);
+        self.place_page();
+        if self.state.open && self.state.view == View::Settings {
+            self.paint_popup();
+            self.focus_page();
+        }
+    }
+
     fn place_page(&self) {
-        for tab in Tab::ALL {
-            let p = &self.pages[tab.index()];
+        let bounds = popup::page(self.popup.size(), self.screen.scale);
+        let moving = !self.motion.done();
+        for (id, p) in &self.pages {
             if let Some(h) = &p.host {
-                h.place(popup::page(self.popup.size(), self.screen.scale), popup::visible(tab, self.state, !self.motion.done(), p.ready));
+                let show = popup::visible(&View::App(id.clone()), &self.state, moving, p.ready);
+                h.place(bounds, show);
             }
         }
-    }
-
-    /// The pages fade themselves, in step with the panel: the panel's own opacity does not reach a child window.
-    fn reveal_page(&self, show: bool, ms: u32) {
-        for tab in Tab::ALL {
-            self.tell(tab, &fade_to(show, ms));
+        if let Some(h) = &self.settings.host {
+            let show = popup::visible(&View::Settings, &self.state, moving, self.settings.ready);
+            h.place(bounds, show);
         }
     }
 
-    fn tell(&self, tab: Tab, text: &str) {
-        let p = &self.pages[tab.index()];
-        if let Some(h) = p.host.as_ref().filter(|_| p.ready) {
+    fn reveal_page(&self, show: bool, ms: u32) {
+        let msg = fade_to(show, ms);
+        for id in self.pages.keys() {
+            self.tell_app(id, &msg);
+        }
+        self.tell_settings(&msg);
+    }
+
+    fn tell_app(&self, id: &str, text: &str) {
+        if let Some(p) = self.pages.get(id)
+            && let Some(h) = p.host.as_ref().filter(|_| p.ready)
+        {
             h.tell(text);
         }
     }
 
-    /// The pages follow the panel's tone by `prefers-color-scheme`.
+    fn tell_settings(&self, text: &str) {
+        if let Some(h) = self.settings.host.as_ref().filter(|_| self.settings.ready) {
+            h.tell(text);
+        }
+    }
+
     fn tell_look(&self) {
-        for h in self.pages.iter().filter_map(|p| p.host.as_ref()) {
+        for h in self.pages.values().filter_map(|p| p.host.as_ref()) {
+            h.scheme(!self.light);
+        }
+        if let Some(h) = &self.settings.host {
             h.scheme(!self.light);
         }
     }
 
-    /// The keyboard goes to the tab's page, or to the panel itself (for Esc) where there is none.
-    fn focus_page(&self) {
+    fn push_settings_state(&self, error: Option<&str>) {
+        if !self.settings.ready {
+            return;
+        }
+        let running = self.popup.glass.running();
+        let palette = self.look.panel(!self.light);
+        let wash = if running { palette.wash } else { palette.solid };
+        let loaded: Vec<&str> = self
+            .config
+            .apps
+            .iter()
+            .filter(|a| self.pages.get(&a.id).is_some_and(|p| p.host.is_some()))
+            .map(|a| a.id.as_str())
+            .collect();
+        let payload = json!({
+            "type": "state",
+            "config": self.config,
+            "presets": presets::CATALOG,
+            "loaded": loaded,
+            "activeApp": self.state.last_app,
+            "error": error,
+            "theme": {
+                "dark": !self.light,
+                "font": self.look.font,
+                "textScale": self.look.text,
+                "text": look::css(palette.text),
+                "textSecondary": look::css(palette.text_secondary),
+                "accent": look::css(palette.accent),
+                "accentText": look::css(palette.accent_text),
+                "hover": look::css(palette.hover),
+                "pressed": look::css(palette.pressed),
+                "border": look::css(palette.border),
+                "divider": look::css(palette.divider),
+                "danger": look::css(palette.danger),
+                "wash": look::css(wash),
+            }
+        });
+        self.tell_settings(&payload.to_string());
+    }
+
+    fn focus_page(&mut self) {
         if unsafe { GetForegroundWindow() } != self.popup.hwnd {
             return;
         }
-        match self.pages[self.state.tab.index()].host.as_ref().filter(|h| h.shown()) {
+        if let Some(id) = self.visible_app_id() {
+            let title = self.sync_title_of(&id);
+            self.unread.on_viewed(&id, title.as_deref());
+            self.paint_capsule();
+        }
+        let host = match &self.state.view {
+            View::App(id) => self.pages.get(id).and_then(|p| p.host.as_ref()).filter(|h| h.shown()),
+            View::Settings => self.settings.host.as_ref().filter(|h| h.shown()),
+        };
+        match host {
             Some(h) => h.focus(),
             None => {
                 let _ = unsafe { SetFocus(Some(self.popup.hwnd)) };
@@ -776,55 +1114,162 @@ impl App {
         }
     }
 
-    /// Esc from the panel or a page.
     fn escape(&mut self) {
+        if !self.config.esc_closes_popup {
+            return;
+        }
+        let prev = self.visible_app_id();
         let change = self.state.dismiss();
-        self.act(change);
+        self.act(change, prev);
     }
 
     fn next_tab(&mut self) {
-        let change = self.state.show(self.state.tab.other());
-        self.act(change);
+        if self.config.apps.is_empty() {
+            return;
+        }
+        let next_id = match &self.state.view {
+            View::App(cur) => {
+                let idx = self.config.app_index(cur).map_or(0, |i| (i + 1) % self.config.apps.len());
+                self.config.apps[idx].id.clone()
+            }
+            View::Settings => self.state.last_app.clone(),
+        };
+        let prev = self.visible_app_id();
+        let change = self.state.show_app(&next_id);
+        self.act(change, prev);
     }
 
-    /// One message of the script in a page.
-    fn page_says(&mut self, tab: Tab, message: Message) {
-        site::log(|| format!("{tab:?} says {message:?}"));
+    fn page_says(&mut self, id: String, message: Message) {
+        site::log(|| format!("{id} says {message:?}"));
         match message {
-            Message::Ready => self.page_ready(tab),
+            Message::Ready => self.page_ready(&id),
             Message::Escape => self.escape(),
             Message::NextTab => self.next_tab(),
-            Message::Composing { on } => self.pages[tab.index()].composing = on,
-            Message::Picking { on } => self.pages[tab.index()].picking = on,
-            // (a page can bring up its own tab only)
-            Message::OpenTab { tab: wanted } if wanted == tab => self.summon(tab),
-            Message::OpenTab { .. } => {}
+            Message::Composing { on } => {
+                if let Some(p) = self.pages.get_mut(&id) {
+                    p.composing = on;
+                }
+            }
+            Message::Picking { on } => {
+                if let Some(p) = self.pages.get_mut(&id) {
+                    p.picking = on;
+                }
+            }
+            Message::OpenTab { tab } => {
+                if tab.is_none() || tab.as_deref() == Some(id.as_str()) {
+                    self.summon_app(&id);
+                }
+            }
         }
     }
 
-    /// A notification has been clicked: the panel opens on its tab and comes to the front, also from being hidden.
-    fn summon(&mut self, tab: Tab) {
-        site::log(|| format!("{tab:?} summoned"));
+    fn settings_says(&mut self, cmd: SettingsCommand) {
+        let mut error: Option<String> = None;
+        let mut changed_config = false;
+
+        match cmd {
+            SettingsCommand::Ready => {
+                self.settings_ready();
+                return;
+            }
+            SettingsCommand::Escape => {
+                self.escape();
+                return;
+            }
+            SettingsCommand::ConfigSave { patch } => {
+                self.config.apply_patch(patch);
+                changed_config = true;
+            }
+            SettingsCommand::AppAdd { app } => match self.config.add_app(app) {
+                Ok(_) => changed_config = true,
+                Err(e) => error = Some(e),
+            },
+            SettingsCommand::AppUpdate { id, app } => {
+                let old_url = self.config.app(&id).map(|a| a.url.clone());
+                match self.config.update_app(&id, app) {
+                    Ok(updated) => {
+                        changed_config = true;
+                        // If the URL changed for an already-loaded tab, drop it so next visit loads the new URL.
+                        if old_url.as_deref() != Some(updated.url.as_str()) {
+                            self.pages.remove(&id);
+                        }
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
+            SettingsCommand::AppDelete { id, clear_session } => match self.config.delete_app(&id) {
+                Ok(_) => {
+                    self.pages.remove(&id);
+                    self.unread.clear(&id);
+                    self.state.ensure_valid(&self.config.apps);
+                    if clear_session && let Some(dir) = site::data_dir(&id, self.demo) {
+                        clear_profile_dir_async(dir);
+                    }
+                    changed_config = true;
+                }
+                Err(e) => error = Some(e),
+            },
+            SettingsCommand::AppReorder { ids } => {
+                self.config.reorder_apps(&ids);
+                changed_config = true;
+            }
+            SettingsCommand::TabsUnloadInactive => {
+                self.unload_inactive_tabs();
+                return;
+            }
+            SettingsCommand::TabUnload { id } => {
+                self.unload_tab(&id);
+                return;
+            }
+            SettingsCommand::TabOpen { id } => {
+                if self.config.app(&id).is_some() {
+                    let prev = self.visible_app_id();
+                    let change = self.state.show_app(&id);
+                    self.act(change, prev);
+                }
+                return;
+            }
+        }
+
+        if changed_config {
+            if !self.demo {
+                let _ = self.config.save();
+            }
+            self.rebuild_layout_metrics();
+            self.capsule.painted = None;
+            self.follow();
+            if self.state.open {
+                self.place_popup();
+                self.paint_popup();
+            }
+            self.paint_capsule();
+            self.sync_mouse();
+        }
+        self.push_settings_state(error.as_deref());
+    }
+
+    fn summon_app(&mut self, id: &str) {
+        if self.config.app(id).is_none() {
+            return;
+        }
+        site::log(|| format!("{id} summoned"));
         self.settling = Some(Instant::now() + SETTLING);
-        self.run(match tab {
-            Tab::Calendar => Command::Calendar,
-            Tab::WhatsApp => Command::WhatsApp,
-        });
-        // (it is topmost, so it is seen even where Windows does not let it take the keyboard)
+        let prev = self.visible_app_id();
+        let change = self.state.show_app(id);
+        self.ensure_capsule_for_open(change);
+        self.act(change, prev);
         let _ = unsafe { SetForegroundWindow(self.popup.hwnd) };
         self.focus_page();
     }
 
-    /// What the pages are busy with that keeps the panel.
     fn hold(&self) -> Hold {
-        Hold { composing: self.pages[self.state.tab.index()].composing, picking: self.pages.iter().any(|p| p.picking) }
-    }
-
-    fn set_unread(&mut self, unread: u32) {
-        if unread != self.unread {
-            self.unread = unread;
-            self.paint_capsule();
-        }
+        let composing = self
+            .state
+            .active_app()
+            .and_then(|id| self.pages.get(id))
+            .is_some_and(|p| p.composing);
+        let picking = self.pages.values().any(|p| p.picking);
+        Hold { composing, picking }
     }
 
     fn cut_popup(&mut self) {
@@ -836,29 +1281,44 @@ impl App {
         self.await_glass();
     }
 
-    /// What is under the header of the panel.
     fn content(&self) -> Content<'static> {
-        let page = &self.pages[self.state.tab.index()];
-        let failed = page.failures > 0 && !page.starting;
-        match self.state.tab {
-            _ if page.ready => Content::Page,
-            _ if self.webview.is_none() => Content::Note("Dock Hub needs the Microsoft Edge WebView2 Runtime, which is not installed on this PC."),
-            Tab::Calendar if failed => Content::Note("Google Calendar could not be opened. Check the connection, then press Refresh."),
-            Tab::Calendar => Content::Note("Opening your calendar\u{2026}"),
-            Tab::WhatsApp if failed => Content::Note("WhatsApp could not be opened. Check the connection, then press Refresh."),
-            Tab::WhatsApp => Content::Note("Opening WhatsApp\u{2026}"),
+        if self.webview.is_none() {
+            return Content::Note("Dock Hub needs the Microsoft Edge WebView2 Runtime, which is not installed on this PC.");
+        }
+        match &self.state.view {
+            View::Settings => {
+                if self.settings.ready {
+                    Content::Page
+                } else if self.settings.failures > 0 && !self.settings.starting {
+                    Content::Note("Settings could not be opened. Press Refresh to try again.")
+                } else {
+                    Content::Note("Opening Settings\u{2026}")
+                }
+            }
+            View::App(id) => match self.pages.get(id) {
+                Some(p) if p.ready => Content::Page,
+                Some(p) if p.failures > 0 && !p.starting => Content::Note("This app could not be opened. Check the connection, then press Refresh."),
+                _ => Content::Note("Loading\u{2026}"),
+            },
         }
     }
 
     fn paint_popup(&mut self) {
         let running = self.popup.glass.running();
         let palette = self.look.panel(!self.light);
+        let badges = self.current_badges();
+        let at_top = self.tracker.dock().is_some_and(|d| d.at_top);
         let face = popup::Face {
-            state: self.state,
+            state: &self.state,
+            apps: &self.config.apps,
+            badges: &badges,
+            tabs: &self.header_tabs,
+            tab_scroll: self.tab_scroll,
             look: &self.look,
             palette,
             ground: if running { palette.wash } else { palette.solid },
             scale: self.screen.scale,
+            at_top,
             hover: self.part_hover,
             pressed: self.part_pressed,
             content: self.content(),
@@ -872,7 +1332,11 @@ impl App {
             self.capsule.forget_canvas();
         }
         self.tell_look();
-        let _ = unsafe { SetWindowTextW(self.popup.hwnd, &HSTRING::from(capsule::name(self.state.tab))) };
+        let title = match &self.state.view {
+            View::Settings => "Settings",
+            View::App(id) => self.config.app(id).map_or("Dock Hub", |a| a.name.as_str()),
+        };
+        let _ = unsafe { SetWindowTextW(self.popup.hwnd, &HSTRING::from(title)) };
     }
 
     fn open_popup(&mut self) {
@@ -890,6 +1354,9 @@ impl App {
         self.move_popup();
         self.motion.turn(true, Instant::now());
         self.place_page();
+        if self.state.view == View::Settings {
+            self.push_settings_state(None);
+        }
         unsafe {
             let _ = ShowWindow(self.popup.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.popup.hwnd);
@@ -907,13 +1374,13 @@ impl App {
 
     fn close_popup(&mut self) {
         self.waiting = None;
+        self.resizing = false;
         self.motion.turn(false, Instant::now());
         self.reveal_page(false, if self.look.animated() { popup::CLOSING as u32 } else { 0 });
-        for p in &mut self.pages {
+        for p in self.pages.values_mut() {
             (p.composing, p.picking) = (false, false);
         }
         unsafe {
-            // The keyboard goes back to the window that had it, unless the user has given it to another one meanwhile.
             if GetForegroundWindow() == self.popup.hwnd && IsWindow(Some(self.before)).as_bool() {
                 let _ = SetForegroundWindow(self.before);
             }
@@ -928,13 +1395,14 @@ impl App {
         let _ = unsafe { ShowWindow(self.popup.hwnd, SW_HIDE) };
         self.place_page();
         self.move_popup();
-        // (a Dock that hid itself meanwhile takes the capsule along now)
         self.follow();
     }
 
-    /// The panel has arrived.
     fn popup_rests(&self) {
-        for h in self.pages.iter().filter_map(|p| p.host.as_ref()) {
+        for h in self.pages.values().filter_map(|p| p.host.as_ref()) {
+            h.moved();
+        }
+        if let Some(h) = &self.settings.host {
             h.moved();
         }
     }
@@ -948,6 +1416,7 @@ impl App {
             self.waiting = None;
             if self.popup.painted != Some(self.popup.glass.running()) {
                 self.paint_popup();
+                self.push_settings_state(None);
             }
             self.motion.turn(true, now);
             self.reveal_page(true, popup::OPENING as u32);
@@ -964,10 +1433,8 @@ impl App {
         }
     }
 
-    /// The Dock's windows never become active, so a click on them takes nothing from the panel: while the panel closes at a click
-    /// elsewhere, every press of a mouse button is looked at.
     fn sync_mouse(&mut self) {
-        let wanted = self.state.open && !self.state.pinned;
+        let wanted = self.state.open && !self.state.pinned && self.config.auto_hide_outside_click;
         if wanted == self.mouse.is_some() {
             return;
         }
@@ -984,7 +1451,7 @@ impl App {
 
     fn part_at(&self, x: i32, y: i32) -> Option<Part> {
         let s = self.screen.scale;
-        popup::part_at(x as f32 / s, y as f32 / s, self.popup.size().0 as f32 / s)
+        popup::part_at(x as f32 / s, y as f32 / s, self.popup.size().0 as f32 / s, &self.header_tabs, self.tab_scroll)
     }
 
     fn part_moved(&mut self, part: Option<Part>) {
@@ -995,20 +1462,58 @@ impl App {
     }
 
     fn part_clicked(&mut self, part: Part) {
+        let prev = self.visible_app_id();
         let change = match part {
-            Part::Tab(tab) => self.state.show(tab),
+            Part::Tab(idx) => {
+                let Some(app) = self.config.apps.get(idx) else { return };
+                let id = app.id.clone();
+                self.state.show_app(&id)
+            }
             Part::Refresh => return self.reload(),
+            Part::Settings => self.state.toggle_settings(),
             Part::Pin => self.state.toggle_pin(),
             Part::Close => self.state.close(),
         };
-        self.act(change);
+        self.act(change, prev);
+    }
+
+    fn ensure_capsule_for_open(&mut self, change: Change) {
+        if change == Change::Open && self.slot.is_none() {
+            let full = self.named.width();
+            let count = self.config.apps.len();
+            let density = self.config.pill_density;
+            let slot = match self.tracker.dock() {
+                Some(d) => capsule::place_dock(d, &self.screen, full, count, density),
+                None => capsule::place_free(&self.screen, full, count, density),
+            };
+            self.show_capsule(slot, None);
+        }
     }
 
     fn run(&mut self, command: Command) {
+        let prev = self.visible_app_id();
         let change = match command {
-            Command::Toggle => self.state.press(self.state.tab),
-            Command::Calendar => self.state.show(Tab::Calendar),
-            Command::WhatsApp => self.state.show(Tab::WhatsApp),
+            Command::Toggle => {
+                if self.state.open {
+                    self.state.close()
+                } else {
+                    let target = self.state.last_app.clone();
+                    self.state.show_app(&target)
+                }
+            }
+            Command::Calendar => {
+                let target = if self.config.app("calendar").is_some() { "calendar".to_string() } else { self.config.first_id() };
+                self.state.show_app(&target)
+            }
+            Command::WhatsApp => {
+                let target = if self.config.app("whatsapp").is_some() { "whatsapp".to_string() } else { self.config.first_id() };
+                self.state.show_app(&target)
+            }
+            Command::Settings => self.state.show_settings(),
+            Command::UnloadInactive => {
+                self.unload_inactive_tabs();
+                return;
+            }
             Command::Pin => self.state.toggle_pin(),
             Command::Refresh => {
                 self.tracker = Tracker::default();
@@ -1020,21 +1525,72 @@ impl App {
                 return;
             }
             Command::Quit => return,
+            Command::AppIndex(idx) => {
+                let Some(app) = self.config.apps.get(idx) else { return };
+                let id = app.id.clone();
+                self.state.show_app(&id)
+            }
         };
-        // (a second start while the Dock hides: the panel needs the capsule's place)
-        if change == Change::Open && self.slot.is_none() {
-            let full = self.named.width();
-            let slot = match self.tracker.dock() {
-                Some(d) => dock::place(d, &self.screen, full, capsule::COMPACT_WIDTH),
-                None => dock::place_free(&self.screen, full),
-            };
-            self.show_capsule(slot, None);
+        self.ensure_capsule_for_open(change);
+        self.act(change, prev);
+    }
+
+    // ---- Live Drag-to-Resize
+
+    fn on_enter_size_move(&mut self) {
+        self.resizing = true;
+        self.drag_anchor = self.rest;
+    }
+
+    fn on_sizing(&mut self, proposed: &mut RECT) {
+        let at_top = self.tracker.dock().is_some_and(|d| d.at_top);
+        let clamped = popup::clamp_drag_rect(*proposed, self.drag_anchor, &self.screen.work, self.screen.scale, at_top);
+        *proposed = clamped;
+        self.rest = clamped;
+        self.popup.rect = clamped;
+        self.rebuild_layout_metrics();
+        self.place_page();
+        self.cut_popup();
+        self.paint_popup();
+    }
+
+    fn on_exit_size_move(&mut self) {
+        self.resizing = false;
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(self.popup.hwnd, &mut r) }.is_ok() {
+            self.rest = r;
+            self.popup.rect = r;
+            let s = self.screen.scale.max(0.5);
+            let lw = (width(&r) as f32 / s).round() as i32;
+            let lh = (height(&r) as f32 / s).round() as i32;
+            let active = self.state.active_app().map(str::to_string);
+            self.config.apply_resized(active.as_deref(), lw, lh);
+            if !self.demo {
+                let _ = self.config.save();
+            }
+            self.rebuild_layout_metrics();
+            self.cut_popup();
+            self.place_page();
+            self.paint_popup();
+            self.push_settings_state(None);
+            self.popup_rests();
         }
-        self.act(change);
     }
 }
 
-/// Tells a page to fade in or out over `ms`.
+/// Removes a deleted app's WebView2 profile folder cleanly in the background (retrying briefly
+/// while WebView2 child processes release file locks).
+fn clear_profile_dir_async(dir: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+}
+
 fn fade_to(show: bool, ms: u32) -> String {
     json!({"type": if show { "show" } else { "hide" }, "ms": ms}).to_string()
 }
@@ -1051,14 +1607,11 @@ fn is_ours(h: HWND) -> bool {
     }
 }
 
-/// Whether `h` is this window, a window in it, or one that belongs to it.
 fn descends(h: HWND, from: HWND) -> bool {
     unsafe { h == from || GetAncestor(h, GA_ROOT) == from || GetAncestor(h, GA_ROOTOWNER) == from }
 }
 
-/// Whether `pid` is `ancestor` or was started by it, directly or not. `parents` maps each process to the one that started it.
 fn started_by(pid: u32, ancestor: u32, parents: &HashMap<u32, u32>) -> bool {
-    // (ids are used again: the walk must end even if they make a circle)
     let mut at = pid;
     for _ in 0..16 {
         if at == ancestor {
@@ -1087,7 +1640,6 @@ fn process_parents() -> HashMap<u32, u32> {
     parents
 }
 
-/// Whether the window, or one that owns it, is `of`.
 fn owned_by(h: HWND, of: impl Fn(HWND) -> bool) -> bool {
     let mut at = h;
     for _ in 0..8 {
@@ -1102,24 +1654,28 @@ fn owned_by(h: HWND, of: impl Fn(HWND) -> bool) -> bool {
     false
 }
 
-/// Whose window this is, for the panel. The web views' windows are of another process, so the process alone does not say it.
 fn whose(h: HWND) -> Whose {
-    let (panes, browsers) = with(|a| ([a.popup.hwnd, a.capsule.hwnd], a.pages.each_ref().map(|p| p.host.as_ref().map(|h| h.browser)))).unwrap_or_default();
+    let (panes, browsers) = with(|a| {
+        let mut b: Vec<Option<u32>> = a.pages.values().map(|p| p.host.as_ref().map(|h| h.browser)).collect();
+        b.push(a.settings.host.as_ref().map(|h| h.browser));
+        ([a.popup.hwnd, a.capsule.hwnd], b)
+    })
+    .unwrap_or_default();
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let ours = is_ours(h) || owned_by(h, |w| panes.iter().any(|p| !p.is_invalid() && descends(w, *p)));
     let program = dock::program(pid);
-    // (a dialog of a web view's: of its browser, or of a process that one has started. Only web view processes count: a
-    // browser started for a link is a child of this program too)
     let browser = popup::of_browser(pid, &browsers)
         || (!ours && program.ends_with("\\msedgewebview2.exe") && started_by(pid, unsafe { GetCurrentProcessId() }, &process_parents()));
     Whose { ours, browser, input: program.ends_with("\\textinputhost.exe") }
 }
 
-/// Closes the panel when `h`, which has been pressed or has come to the front, is somebody else's.
 fn touched(h: HWND, pressed: bool) {
     let whose = whose(h);
     with(|a| {
+        if a.resizing || !a.config.auto_hide_outside_click {
+            return;
+        }
         let settling = !pressed && a.settling.is_some_and(|t| Instant::now() < t);
         if !settling && whose.ends_panel(pressed, a.hold()) {
             if a.state.open {
@@ -1127,49 +1683,31 @@ fn touched(h: HWND, pressed: bool) {
                 unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
                 site::log(|| format!("elsewhere: {} by {}", if pressed { "a press" } else { "the front" }, dock::program(pid)));
             }
+            let prev = a.visible_app_id();
             let change = a.state.dismiss();
-            a.act(change);
+            a.act(change, prev);
         }
     });
 }
 
-/// Where a tab's links go: `Inside` stays in the panel, `Browser` opens the user's own and stays put.
-fn links(route: fn(&str) -> Route) -> webview::Links {
-    Box::new(move |url| {
-        let to = route(url);
-        if to == Route::Browser {
-            site::open_in_browser(url);
-        }
-        to == Route::Inside
-    })
-}
-
-/// Where a tab's links that ask for a window go. One on the site's own app also brings the panel up: that is what a page
-/// does when its notification is clicked.
-fn windows(route: fn(&str) -> Route, is_app: fn(&str) -> bool, tab: Tab) -> webview::Links {
-    let link = links(route);
-    Box::new(move |url| {
-        if is_app(url) {
-            post(WM_SUMMON, tab.index(), 0);
-        }
-        link(url)
-    })
-}
-
-/// Hands the pages' messages to the app.
-fn deliver() {
-    while let Some((tab, text)) = next(&FROM_PAGES) {
-        // (the pages are somebody else's: what is not one of their few messages is left out)
-        if let Ok(message) = serde_json::from_str(&text) {
-            with(|a| a.page_says(tab, message));
+fn deliver_pages() {
+    while let Some((id, text)) = dequeue(&FROM_PAGES) {
+        if let Ok(message) = serde_json::from_str::<Message>(&text) {
+            with(|a| a.page_says(id, message));
         }
     }
 }
 
-/// Whether `candidate` is over `window`. Both are topmost, and RustyFiles changes the order when it shows its own background.
+fn deliver_settings() {
+    while let Some(text) = dequeue(&FROM_SETTINGS) {
+        if let Ok(cmd) = serde_json::from_str::<SettingsCommand>(&text) {
+            with(|a| a.settings_says(cmd));
+        }
+    }
+}
+
 fn is_above(candidate: HWND, window: HWND) -> bool {
     let mut at = window;
-    // (the order can change under the walk, which would then never end)
     for _ in 0..2000 {
         let Ok(above) = (unsafe { GetWindow(at, GW_HWNDPREV) }) else { break };
         if above == candidate {
@@ -1180,7 +1718,6 @@ fn is_above(candidate: HWND, window: HWND) -> bool {
     false
 }
 
-/// Without a Dock to follow, the capsule makes way for a window that fills the screen by itself.
 fn fullscreen(screen: &Screen) -> bool {
     unsafe {
         let front = GetForegroundWindow();
@@ -1188,11 +1725,15 @@ fn fullscreen(screen: &Screen) -> bool {
         let n = GetClassNameW(front, &mut class) as usize;
         let desktop = matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW" | "");
         let mut r = RECT::default();
-        !desktop && GetWindowRect(front, &mut r).is_ok() && r.left <= screen.monitor.left && r.top <= screen.monitor.top && r.right >= screen.monitor.right && r.bottom >= screen.monitor.bottom
+        !desktop
+            && GetWindowRect(front, &mut r).is_ok()
+            && r.left <= screen.monitor.left
+            && r.top <= screen.monitor.top
+            && r.right >= screen.monitor.right
+            && r.bottom >= screen.monitor.bottom
     }
 }
 
-/// Light glass with dark text over a bright backdrop, with the Dock's own two limits.
 fn wants_light(now: bool, luma: f32) -> bool {
     if now { luma >= 0.46 } else { luma > 0.58 }
 }
@@ -1205,7 +1746,6 @@ fn registry_text(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
     Some(String::from_utf16_lossy(&text[..n]))
 }
 
-/// The installed WebView2 runtime, by the registry value Microsoft documents for it.
 fn webview_version() -> Option<String> {
     let machine = w!(r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}");
     let user = w!(r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}");
@@ -1216,7 +1756,6 @@ fn webview_version() -> Option<String> {
 }
 
 unsafe extern "system" fn dock_moved(_: HWINEVENTHOOK, _: u32, _: HWND, object: i32, _: i32, _: u32, _: u32) {
-    // (the caret and the pointer move too; of a burst of events one look is enough)
     if object == OBJID_WINDOW.0 && !DOCK_PENDING.swap(true, Ordering::Relaxed) {
         post(WM_DOCK, 0, 0);
     }
@@ -1261,37 +1800,50 @@ unsafe extern "system" fn capsule_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_INACTIVE => {
             touched(unsafe { GetForegroundWindow() }, false);
         }
-        WM_MAIL => deliver(),
+        WM_MAIL => deliver_pages(),
+        WM_SETTINGS_MAIL => deliver_settings(),
         WM_MADE => {
-            if let Some(tab) = Tab::of_index(wp.0)
-                && let Some(made) = MADE.with(|m| m.borrow_mut()[wp.0].take())
-            {
-                with(|a| a.page_made(tab, made));
+            while let Some((id, made)) = MADE_PAGES.with(|m| m.borrow_mut().pop_front()) {
+                with(|a| a.page_made(id, made));
+            }
+        }
+        WM_SETTINGS_MADE => {
+            if let Some(made) = MADE_SETTINGS.with(|m| m.borrow_mut().take()) {
+                with(|a| a.settings_made(made));
             }
         }
         WM_LOST => {
-            if let Some(tab) = Tab::of_index(wp.0) {
-                with(|a| a.page_lost(tab));
+            while let Some(id) = dequeue(&LOST_PAGES) {
+                with(|a| a.page_lost(&id));
             }
         }
-        WM_UNREAD => {
-            with(|a| a.set_unread(u32::try_from(wp.0).unwrap_or(u32::MAX)));
+        WM_SETTINGS_LOST => {
+            with(App::settings_lost);
+        }
+        WM_TITLE => {
+            while let Some((id, title)) = dequeue(&TITLE_UPDATES) {
+                with(|a| a.on_title_update(&id, &title));
+            }
+        }
+        WM_NOTIFY => {
+            while let Some(id) = dequeue(&NOTIFY_UPDATES) {
+                with(|a| a.on_notify_activity(&id));
+            }
         }
         WM_FOCUS => {
-            with(|a| a.focus_page());
+            with(App::focus_page);
         }
-        // (the page hears of the click first, while the app is not at work: it answers with messages of its own)
         WM_TOAST => {
-            if let Some(tab) = u32::try_from(wp.0).ok().and_then(toast::clicked) {
-                with(|a| a.summon(tab));
+            if let Some(app_id) = u32::try_from(wp.0).ok().and_then(toast::clicked) {
+                with(|a| a.summon_app(&app_id));
             }
         }
         WM_SUMMON => {
-            if let Some(tab) = Tab::of_index(wp.0) {
-                with(|a| a.summon(tab));
+            while let Some(id) = dequeue(&SUMMON_QUEUE) {
+                with(|a| a.summon_app(&id));
             }
         }
-        WM_DO => match Command::from(wp.0) {
+        WM_DO => match Command::from_raw(wp.0) {
             Some(Command::Quit) => {
                 let _ = unsafe { DestroyWindow(hwnd) };
             }
@@ -1326,10 +1878,14 @@ unsafe extern "system" fn capsule_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_LBUTTONUP => {
             with(|a| {
                 let pressed = a.pressed.take();
-                match a.capsule_button(x).filter(|t| pressed == Some(*t) && contains(&a.capsule.rect, x, y)) {
-                    Some(tab) => {
-                        let change = a.state.press(tab);
-                        a.act(change);
+                match a.capsule_button(x).filter(|idx| pressed == Some(*idx) && contains(&a.capsule.rect, x, y)) {
+                    Some(idx) => {
+                        if let Some(app) = a.config.apps.get(idx) {
+                            let id = app.id.clone();
+                            let prev = a.visible_app_id();
+                            let change = a.state.press_app(&id);
+                            a.act(change, prev);
+                        }
                     }
                     None => a.paint_capsule(),
                 }
@@ -1342,7 +1898,8 @@ unsafe extern "system" fn capsule_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             with(|a| {
                 a.state = State::default();
                 a.sync_mouse();
-                a.pages = Default::default();
+                a.pages.clear();
+                a.settings = Page::default();
                 a.capsule.glass.remove();
                 a.popup.glass.remove();
                 if let Some((_, h)) = a.hook.take() {
@@ -1362,6 +1919,54 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_TIMER => {
             with(App::motion_frame);
         }
+        WM_NCHITTEST => {
+            let edge = with(|a| {
+                let cx = x - a.popup.rect.left;
+                let cy = y - a.popup.rect.top;
+                let w = width(&a.popup.rect);
+                let h = height(&a.popup.rect);
+                let at_top = a.tracker.dock().is_some_and(|d| d.at_top);
+                popup::hit_test_resize(cx, cy, w, h, a.screen.scale, at_top)
+            })
+            .flatten();
+            return LRESULT(match edge {
+                Some(ResizeEdge::Top) => HTTOP as isize,
+                Some(ResizeEdge::Bottom) => HTBOTTOM as isize,
+                Some(ResizeEdge::Right) => HTRIGHT as isize,
+                Some(ResizeEdge::TopRight) => HTTOPRIGHT as isize,
+                Some(ResizeEdge::BottomRight) => HTBOTTOMRIGHT as isize,
+                None => HTCLIENT as isize,
+            });
+        }
+        WM_GETMINMAXINFO => {
+            if let Some((min_w, min_h, max_w, max_h)) = with(|a| {
+                let s = a.screen.scale;
+                let ww = width(&a.screen.work);
+                let wh = height(&a.screen.work);
+                (
+                    ((MIN_WIDTH as f32 * s).round() as i32).min(ww),
+                    ((MIN_HEIGHT as f32 * s).round() as i32).min(wh),
+                    ((MAX_WIDTH as f32 * s).round() as i32).min(ww),
+                    ((MAX_HEIGHT as f32 * s).round() as i32).min(wh),
+                )
+            }) {
+                let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                info.ptMinTrackSize = POINT { x: min_w, y: min_h };
+                info.ptMaxTrackSize = POINT { x: max_w, y: max_h };
+                return LRESULT(0);
+            }
+        }
+        WM_ENTERSIZEMOVE => {
+            with(App::on_enter_size_move);
+        }
+        WM_SIZING => {
+            let rect = unsafe { &mut *(lp.0 as *mut RECT) };
+            with(|a| a.on_sizing(rect));
+            return LRESULT(1);
+        }
+        WM_EXITSIZEMOVE => {
+            with(App::on_exit_size_move);
+        }
         WM_SETFOCUS => post(WM_FOCUS, 0, 0),
         WM_ACTIVATE if wp.0 as u32 & 0xFFFF == WA_INACTIVE => post(WM_INACTIVE, 0, 0),
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
@@ -1369,6 +1974,16 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_KEYDOWN if wp.0 as u16 == VK_TAB.0 && unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0 => {
             with(App::next_tab);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) as i16) as f32;
+            with(|a| {
+                let max_scroll = a.header_tabs.max_scroll();
+                if max_scroll > 0.0 {
+                    a.tab_scroll = (a.tab_scroll - delta * 0.25).clamp(0.0, max_scroll);
+                    a.paint_popup();
+                }
+            });
         }
         WM_MOUSEMOVE => {
             track_leave(hwnd);
@@ -1395,11 +2010,11 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             });
         }
-        // (Alt+F4 closes the panel, not the program)
         WM_CLOSE => {
             with(|a| {
+                let prev = a.visible_app_id();
                 let change = a.state.close();
-                a.act(change);
+                a.act(change, prev);
             });
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -1407,23 +2022,34 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     LRESULT(0)
 }
 
-/// The right click's menu. The app is not borrowed while it is open: its messages go on.
+/// Dynamic right-click menu on the capsule.
 fn menu(hwnd: HWND) {
-    let pinned = with(|a| a.state.pinned).unwrap_or_default();
+    let (apps, pinned, has_inactive) = with(|a| {
+        let names: Vec<String> = a.config.apps.iter().map(|e| e.name.clone()).collect();
+        let active = a.visible_app_id();
+        let inactive = a.pages.keys().any(|id| active.as_deref() != Some(id.as_str()));
+        (names, a.state.pinned, inactive)
+    })
+    .unwrap_or_default();
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
+        for (idx, name) in apps.iter().enumerate() {
+            let label = HSTRING::from(format!("Open {name}"));
+            let _ = AppendMenuW(m, MF_STRING, Command::AppIndex(idx).to_raw(), &label);
+        }
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        let unload_flags = if has_inactive { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(m, unload_flags, Command::UnloadInactive.to_raw(), w!("Unload inactive tabs"));
+        let _ = AppendMenuW(m, MF_STRING, Command::Settings.to_raw(), w!("Settings\u{2026}"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let pin = if pinned { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(m, MF_STRING, Command::Calendar as usize, w!("Open Calendar"));
-        let _ = AppendMenuW(m, MF_STRING, Command::WhatsApp as usize, w!("Open WhatsApp"));
+        let _ = AppendMenuW(m, pin, Command::Pin.to_raw(), w!("Toggle Pin"));
+        let _ = AppendMenuW(m, MF_STRING, Command::Refresh.to_raw(), w!("Refresh Dock Position"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(m, pin, Command::Pin as usize, w!("Toggle Pin"));
-        let _ = AppendMenuW(m, MF_STRING, Command::Refresh as usize, w!("Refresh Dock Position"));
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(m, MF_STRING, Command::Quit as usize, w!("Quit"));
+        let _ = AppendMenuW(m, MF_STRING, Command::Quit.to_raw(), w!("Quit"));
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
         let before = GetForegroundWindow();
-        // (without this a click elsewhere does not close the menu)
         let _ = SetForegroundWindow(hwnd);
         let choice = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, at.x, at.y, None, hwnd, None);
         let _ = DestroyMenu(m);
@@ -1436,12 +2062,25 @@ fn menu(hwnd: HWND) {
     }
 }
 
-/// What `--diagnose-dock` prints: what is found of the Dock and what follows from it. Changes nothing and shows no window.
+/// What `--diagnose-dock` prints: what is found of the Dock and what follows from it.
 fn diagnose() -> String {
     let show = |r: &RECT| format!("({}, {}) - ({}, {})  {} x {}", r.left, r.top, r.right, r.bottom, width(r), height(r));
     let mut out = String::from("\nrusty-dock-hub: Dock diagnosis\n");
     let mut line = |name: &str, value: String| out.push_str(&format!("  {name:<18}{value}\n"));
     let exists = |p: Option<std::path::PathBuf>| p.map_or("no path".into(), |p| format!("{} ({})", p.display(), if p.exists() { "found" } else { "missing" }));
+    let cfg = AppConfig::load();
+    line("config.json", exists(config::config_path()));
+    line(
+        "config",
+        format!(
+            "{} apps, default {} x {}, density {:?}, badge {:?}",
+            cfg.apps.len(),
+            cfg.default_width,
+            cfg.default_height,
+            cfg.pill_density,
+            cfg.unread_badge_mode
+        ),
+    );
     line("look.json", exists(look::path()));
     line("settings.toml", exists(look::settings_path()));
     let look = Reader::default().read(look::stamp());
@@ -1455,7 +2094,8 @@ fn diagnose() -> String {
         line("island", format!("{}, {}, pid {}, window {}", show(&i.glass), if i.visible { "visible" } else { "hidden" }, i.pid, show(&i.window)));
     }
     let Ok(fonts) = Fonts::new() else { return out + "  no DirectWrite\n" };
-    let full = Buttons::named(&fonts, &look).width();
+    let full = Buttons::named(&cfg.apps, &fonts, &look).width();
+    let compact = capsule::compact_width(cfg.apps.len());
     let found: Option<Dock> = dock::find(&screen);
     let slot = match &found {
         Some(d) => {
@@ -1465,12 +2105,12 @@ fn diagnose() -> String {
             let edge = d.next.map_or(screen.monitor.right, |n| n.glass.left);
             let need = |w: f32| (w * d.unit()).ceil();
             line("gap", format!("{} px between the islands, {} px usable (pinned apps need room to grow)", edge - d.left.glass.right, (d.reach(&screen) - d.left.glass.right - 2 * gap).max(0)));
-            line("capsule needs", format!("{} px with names, {} px with icons only", need(full), need(capsule::COMPACT_WIDTH)));
-            dock::place(d, &screen, full, capsule::COMPACT_WIDTH)
+            line("capsule needs", format!("{} px with names, {} px with icons only", need(full), need(compact)));
+            capsule::place_dock(d, &screen, full, cfg.apps.len(), cfg.pill_density)
         }
         None => {
             line("Dock", "not found".into());
-            dock::place_free(&screen, full)
+            capsule::place_free(&screen, full, cfg.apps.len(), cfg.pill_density)
         }
     };
     let spot = match slot.spot {
@@ -1479,8 +2119,12 @@ fn diagnose() -> String {
         Spot::Free => "bottom left of the work area",
     };
     line("capsule", format!("{}, {spot}, {}", show(&slot.rect), if slot.compact { "icons only" } else { "with names" }));
-    let apps = found.and_then(|d| d.next).map(|n| n.glass);
-    line("popup", show(&popup::place(&slot.rect, apps.as_ref(), &screen, found.is_some_and(|d| d.at_top))));
+    let apps_island = found.and_then(|d| d.next).map(|n| n.glass);
+    let (pw, ph) = cfg.size_for(cfg.apps.first().map(|a| a.id.as_str()));
+    line(
+        "popup",
+        show(&popup::place_sized(&slot.rect, apps_island.as_ref(), &screen, found.is_some_and(|d| d.at_top), pw, ph)),
+    );
     out
 }
 
@@ -1488,7 +2132,6 @@ fn diagnose() -> String {
 mod tests {
     use super::*;
 
-    /// Real windows: a panel with a child that has a child (as the web view has), a window of the panel's, and a stranger.
     #[test]
     fn the_web_views_windows_belong_to_the_panel() {
         let make = |style, parent: Option<HWND>| unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), style, 0, 0, 10, 10, parent, None, None, None) }.unwrap();
@@ -1502,7 +2145,7 @@ mod tests {
         }
         assert!(!descends(stranger, panel) && !descends(HWND::default(), panel));
         let mut state = State::default();
-        state.press(Tab::Calendar);
+        state.press_app("calendar");
         for (h, ends) in [(inner, false), (owned, false), (stranger, true)] {
             let whose = Whose { ours: descends(h, panel), ..Whose::default() };
             let change = if whose.is_elsewhere(false) { state.dismiss() } else { Change::None };
@@ -1523,7 +2166,6 @@ mod tests {
         assert!(process_parents().contains_key(&me));
     }
 
-    /// `install.ps1` is run by Windows PowerShell 5.1, which leaves `$PSScriptRoot` empty in a parameter's default.
     #[test]
     fn the_install_scripts_read_as_powershell() {
         let scripts = concat!(env!("CARGO_MANIFEST_DIR"), r"\scripts");
@@ -1538,9 +2180,9 @@ mod tests {
     fn mail_arrives_in_order() {
         let mail = Mutex::new(VecDeque::new());
         for n in ["1", "2"] {
-            put(&mail, n.to_string());
+            enqueue(&mail, n.to_string(), WM_MAIL);
         }
-        assert_eq!((next(&mail), next(&mail), next(&mail)), (Some("1".into()), Some("2".into()), None));
+        assert_eq!((dequeue(&mail), dequeue(&mail), dequeue(&mail)), (Some("1".into()), Some("2".into()), None));
     }
 
     #[test]
@@ -1548,11 +2190,23 @@ mod tests {
         let of = |args: &[&str]| Command::of_args(args.iter().map(|a| a.to_string()));
         assert_eq!(of(&[]), None);
         assert_eq!(of(&["--calendar"]), Some(Command::Calendar));
+        assert_eq!(of(&["--settings"]), Some(Command::Settings));
         assert_eq!(of(&["--whatsapp", "--quit"]), Some(Command::Quit));
-        for c in 1..=6 {
-            assert_eq!(Command::from(c).unwrap() as usize, c);
+        for c in [
+            Command::Toggle,
+            Command::Calendar,
+            Command::WhatsApp,
+            Command::Settings,
+            Command::UnloadInactive,
+            Command::Pin,
+            Command::Refresh,
+            Command::Quit,
+            Command::AppIndex(0),
+            Command::AppIndex(5),
+        ] {
+            assert_eq!(Command::from_raw(c.to_raw()), Some(c));
         }
-        assert_eq!((Command::from(0), Command::from(7)), (None, None));
+        assert_eq!((Command::from_raw(0), Command::from_raw(99)), (None, None));
     }
 
     #[test]

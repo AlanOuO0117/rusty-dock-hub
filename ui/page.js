@@ -77,7 +77,7 @@
   // web view's own toast, where the program could not show one, and a notification shown through a service worker.
   const Native = window.Notification;
   if (typeof Native === "function") {
-    const open = () => send({ cmd: "open_tab", tab: whatsapp ? "whatsapp" : "calendar" });
+    const open = () => send({ cmd: "open_tab" });
     window.Notification = new Proxy(Native, {
       construct(target, args) {
         const notification = Reflect.construct(target, args);

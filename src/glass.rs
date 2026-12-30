@@ -320,6 +320,24 @@ impl Canvas {
         }
     }
 
+    /// Draws any of the 12 built-in vector icons by ID (falling back to `"globe"`).
+    pub fn app_icon(&self, id: &str, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        match id {
+            "calendar" => self.calendar_icon(x, y, size, c),
+            "chat" => self.chat_icon(x, y, size, c),
+            "mail" => self.mail_icon(x, y, size, c),
+            "outlook" => self.outlook_icon(x, y, size, c),
+            "discord" => self.discord_icon(x, y, size, c),
+            "notes" => self.notes_icon(x, y, size, c),
+            "spark" => self.spark_icon(x, y, size, c),
+            "music" => self.music_icon(x, y, size, c),
+            "code" => self.code_icon(x, y, size, c),
+            "terminal" => self.terminal_icon(x, y, size, c),
+            "bookmark" => self.bookmark_icon(x, y, size, c),
+            _ => self.globe_icon(x, y, size, c),
+        }
+    }
+
     pub fn calendar_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
         self.icon(x, y, size, || {
             let brush = self.brush(c)?;
@@ -357,6 +375,204 @@ impl Canvas {
             self.circle(7.1, 6.3, 1.25, c)?;
             self.circle(11.7, 10.9, 1.25, c)
         })
+    }
+
+    /// Envelope icon (`"mail"`).
+    pub fn mail_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            self.outline(Box2::new(1.8, 3.4, 14.4, 11.2), 2.4, 1.4, c)?;
+            let flap = self.path(v(2.6, 4.6), false, |s| unsafe {
+                s.AddLine(v(9.0, 9.8));
+                s.AddLine(v(15.4, 4.6));
+            })?;
+            unsafe { self.d2d.DrawGeometry(&flap, &brush, 1.4, &self.round_caps) };
+            Ok(())
+        })
+    }
+
+    /// Open envelope with rising letter (`"outlook"`).
+    pub fn outlook_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            self.outline(Box2::new(2.0, 5.2, 14.0, 10.6), 2.2, 1.4, c)?;
+            let letter = self.path(v(4.4, 5.2), false, |s| unsafe {
+                s.AddLine(v(4.4, 2.4));
+                s.AddLine(v(13.6, 2.4));
+                s.AddLine(v(13.6, 5.2));
+            })?;
+            let flap = self.path(v(2.8, 6.8), false, |s| unsafe {
+                s.AddLine(v(9.0, 11.0));
+                s.AddLine(v(15.2, 6.8));
+            })?;
+            unsafe {
+                self.d2d.DrawGeometry(&letter, &brush, 1.4, &self.round_caps);
+                self.d2d.DrawGeometry(&flap, &brush, 1.4, &self.round_caps);
+            }
+            Ok(())
+        })
+    }
+
+    /// Visor/gamepad silhouette (`"discord"`).
+    pub fn discord_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            self.outline(Box2::new(1.8, 4.2, 14.4, 10.0), 4.0, 1.4, c)?;
+            unsafe {
+                self.d2d.DrawLine(v(5.0, 4.2), v(6.4, 2.5), &brush, 1.4, &self.round_caps);
+                self.d2d.DrawLine(v(13.0, 4.2), v(11.6, 2.5), &brush, 1.4, &self.round_caps);
+            }
+            self.circle(6.4, 9.2, 1.25, c)?;
+            self.circle(11.6, 9.2, 1.25, c)
+        })
+    }
+
+    /// Document page with folded corner (`"notes"`).
+    pub fn notes_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let page = self.path(v(3.4, 2.0), true, |s| unsafe {
+                s.AddLine(v(11.0, 2.0));
+                s.AddLine(v(14.6, 5.6));
+                s.AddLine(v(14.6, 16.0));
+                s.AddLine(v(3.4, 16.0));
+            })?;
+            let fold = self.path(v(11.0, 2.0), false, |s| unsafe {
+                s.AddLine(v(11.0, 5.6));
+                s.AddLine(v(14.6, 5.6));
+            })?;
+            unsafe {
+                self.d2d.DrawGeometry(&page, &brush, 1.4, &self.round_caps);
+                self.d2d.DrawGeometry(&fold, &brush, 1.3, &self.round_caps);
+                self.d2d.DrawLine(v(6.0, 8.8), v(12.0, 8.8), &brush, 1.3, &self.round_caps);
+                self.d2d.DrawLine(v(6.0, 11.4), v(12.0, 11.4), &brush, 1.3, &self.round_caps);
+                self.d2d.DrawLine(v(6.0, 14.0), v(9.8, 14.0), &brush, 1.3, &self.round_caps);
+            }
+            Ok(())
+        })
+    }
+
+    /// Four-point sparkle (`"spark"`).
+    pub fn spark_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let star = self.path(v(8.2, 2.6), true, |s| unsafe {
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(8.2, 6.8), point2: v(10.2, 8.8), point3: v(14.4, 8.8) });
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(10.2, 8.8), point2: v(8.2, 10.8), point3: v(8.2, 15.0) });
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(8.2, 10.8), point2: v(6.2, 8.8), point3: v(2.0, 8.8) });
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(6.2, 8.8), point2: v(8.2, 6.8), point3: v(8.2, 2.6) });
+            })?;
+            unsafe {
+                self.d2d.DrawGeometry(&star, &brush, 1.4, &self.round_caps);
+                self.d2d.DrawLine(v(14.4, 2.4), v(14.4, 5.4), &brush, 1.3, &self.round_caps);
+                self.d2d.DrawLine(v(12.9, 3.9), v(15.9, 3.9), &brush, 1.3, &self.round_caps);
+            }
+            Ok(())
+        })
+    }
+
+    /// Beamed eighth notes (`"music"`).
+    pub fn music_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let stems = self.path(v(6.8, 13.4), false, |s| unsafe {
+                s.AddLine(v(6.8, 4.4));
+                s.AddLine(v(14.6, 2.8));
+                s.AddLine(v(14.6, 11.8));
+            })?;
+            unsafe {
+                self.d2d.DrawGeometry(&stems, &brush, 1.5, &self.round_caps);
+                self.d2d.DrawLine(v(6.8, 7.2), v(14.6, 5.6), &brush, 1.3, &self.round_caps);
+                self.d2d.FillEllipse(&D2D1_ELLIPSE { point: v(4.9, 13.6), radiusX: 2.2, radiusY: 1.7 }, &brush);
+                self.d2d.FillEllipse(&D2D1_ELLIPSE { point: v(12.7, 12.0), radiusX: 2.2, radiusY: 1.7 }, &brush);
+            }
+            Ok(())
+        })
+    }
+
+    /// Globe (`"globe"`).
+    pub fn globe_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            unsafe {
+                self.d2d.DrawEllipse(&D2D1_ELLIPSE { point: v(9.0, 9.0), radiusX: 6.8, radiusY: 6.8 }, &brush, 1.4, None);
+                self.d2d.DrawEllipse(&D2D1_ELLIPSE { point: v(9.0, 9.0), radiusX: 3.1, radiusY: 6.8 }, &brush, 1.2, None);
+                self.d2d.DrawLine(v(2.3, 9.0), v(15.7, 9.0), &brush, 1.2, &self.round_caps);
+            }
+            Ok(())
+        })
+    }
+
+    /// Code brackets (`"code"`).
+    pub fn code_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let left = self.path(v(6.0, 5.2), false, |s| unsafe {
+                s.AddLine(v(2.2, 9.0));
+                s.AddLine(v(6.0, 12.8));
+            })?;
+            let right = self.path(v(12.0, 5.2), false, |s| unsafe {
+                s.AddLine(v(15.8, 9.0));
+                s.AddLine(v(12.0, 12.8));
+            })?;
+            unsafe {
+                self.d2d.DrawGeometry(&left, &brush, 1.5, &self.round_caps);
+                self.d2d.DrawGeometry(&right, &brush, 1.5, &self.round_caps);
+                self.d2d.DrawLine(v(10.2, 3.8), v(7.8, 14.2), &brush, 1.4, &self.round_caps);
+            }
+            Ok(())
+        })
+    }
+
+    /// Terminal prompt (`"terminal"`).
+    pub fn terminal_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            self.outline(Box2::new(1.8, 2.8, 14.4, 12.4), 2.6, 1.4, c)?;
+            let prompt = self.path(v(4.8, 6.4), false, |s| unsafe {
+                s.AddLine(v(7.8, 9.0));
+                s.AddLine(v(4.8, 11.6));
+            })?;
+            unsafe {
+                self.d2d.DrawGeometry(&prompt, &brush, 1.4, &self.round_caps);
+                self.d2d.DrawLine(v(9.4, 11.6), v(13.2, 11.6), &brush, 1.4, &self.round_caps);
+            }
+            Ok(())
+        })
+    }
+
+    /// Ribbon bookmark (`"bookmark"`).
+    pub fn bookmark_icon(&self, x: f32, y: f32, size: f32, c: Color) -> Result<()> {
+        self.icon(x, y, size, || {
+            let brush = self.brush(c)?;
+            let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let ribbon = self.path(v(4.2, 2.2), true, |s| unsafe {
+                s.AddLine(v(13.8, 2.2));
+                s.AddLine(v(13.8, 15.8));
+                s.AddLine(v(9.0, 12.2));
+                s.AddLine(v(4.2, 15.8));
+            })?;
+            unsafe { self.d2d.DrawGeometry(&ribbon, &brush, 1.4, &self.round_caps) };
+            Ok(())
+        })
+    }
+
+    /// Subtle corner resize lines drawn at the top-right or bottom-right grip.
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Color) -> Result<()> {
+        let brush = self.brush(c)?;
+        unsafe {
+            self.d2d.DrawLine(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, &brush, width, &self.round_caps);
+        }
+        Ok(())
     }
 }
 
