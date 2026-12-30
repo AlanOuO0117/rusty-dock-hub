@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Calendar (demo)</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fff; --text: #1f1f1f; --dim: #5f6368; --line: #dadce0; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #131314; --text: #e3e3e3; --dim: #9aa0a6; --line: #333537; } }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 13px "Segoe UI", sans-serif; }
+  header { padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line); }
+  header small { color: var(--dim); }
+  main { flex: 1; display: grid; grid-template-columns: repeat(7, 1fr); grid-template-rows: auto 1fr; }
+  h2 { font-size: 12px; font-weight: 600; color: var(--dim); text-align: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  section { border-right: 1px solid var(--line); padding: 4px; display: flex; flex-direction: column; gap: 4px; }
+  p { border-radius: 6px; padding: 4px 6px; color: #fff; }
+  p b { display: block; }
+  .a { background: #039be5; } .b { background: #33b679; } .c { background: #8e24aa; } .d { background: #d50000; }
+</style>
+</head>
+<body>
+<header><strong>Demo week</strong><small>Made-up events. Nothing is loaded from the network.</small></header>
+<main>
+  <h2>Mon</h2><h2>Tue</h2><h2>Wed</h2><h2>Thu</h2><h2>Fri</h2><h2>Sat</h2><h2>Sun</h2>
+  <section><p class="a"><b>Lecture</b>09:30</p></section>
+  <section><p class="d"><b>Midterm</b>10:00</p><p class="b"><b>Tutoring</b>15:00</p></section>
+  <section><p class="a"><b>Lecture</b>09:30</p><p class="c"><b>Dinner</b>19:30</p></section>
+  <section><p class="b"><b>Tutorial</b>13:00</p></section>
+  <section><p class="d"><b>Essay due</b>23:00</p></section>
+  <section><p class="c"><b>Film night</b>20:00</p></section>
+  <section></section>
+</main>
+</body>
+</html>

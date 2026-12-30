@@ -1,0 +1,8 @@
+/target/
+.env*
+*.log
+*.db
+*.sqlite
+*.dpapi
+oauth_client.json
+
