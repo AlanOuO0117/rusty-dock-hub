@@ -18,6 +18,14 @@ pub const GAP: f32 = 8.0;
 pub const ISLAND_HEIGHT: f32 = 48.0;
 /// RustyFiles makes an island's window region 1 px larger than the glass on every side, to keep its smooth edge.
 const REGION_SLACK: i32 = 1;
+/// The spare room (logical px) a fuller layout needs before the capsule goes back to it.
+const HYSTERESIS: f32 = 24.0;
+/// Device px by which the islands may waver without the capsule taking notice.
+const JITTER: i32 = 3;
+/// The Dock has to keep a new shape for this long before the capsule follows it: it animates under the pointer.
+pub const SETTLE: Duration = Duration::from_millis(200);
+/// An island that is still on the screen but not at rest: for this long the capsule stays as it is.
+const HOLD: Duration = Duration::from_millis(300);
 
 pub fn width(r: &RECT) -> i32 {
     r.right - r.left
@@ -210,8 +218,64 @@ pub struct Slot {
     pub unit: f32,
 }
 
-/// The capsule's place for the widths (dock units) it wants with and without names.
-pub fn place(dock: &Dock, screen: &Screen, full: f32, compact: f32) -> Slot {
+impl Slot {
+    /// Whether going from `self` to `other` would not be worth a change on the screen.
+    fn looks_like(&self, other: &Slot) -> bool {
+        let near = |a: i32, b: i32| a.abs_diff(b) <= JITTER as u32;
+        (self.spot, self.compact) == (other.spot, other.compact)
+            && near(self.rect.left, other.rect.left)
+            && near(self.rect.top, other.rect.top)
+            && near(self.rect.right, other.rect.right)
+            && near(self.rect.bottom, other.rect.bottom)
+    }
+}
+
+/// What to do with the place the capsule would take now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// It is where it is already.
+    Same,
+    /// The Dock may still be moving.
+    Wait,
+    Apply(Slot),
+}
+
+/// Holds a new place back until the Dock has kept it for `SETTLE`.
+#[derive(Default)]
+pub struct Settle {
+    pending: Option<(Slot, Instant)>,
+}
+
+impl Settle {
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+
+    /// `current` is where the capsule is on the screen; `None` when it is not shown.
+    pub fn step(&mut self, current: Option<&Slot>, target: Slot, now: Instant) -> Step {
+        if current.is_some_and(|c| c.looks_like(&target)) {
+            self.pending = None;
+            return Step::Same;
+        }
+        match self.pending {
+            Some((p, since)) if p.looks_like(&target) => {
+                if now - since < SETTLE {
+                    return Step::Wait;
+                }
+                self.pending = None;
+                Step::Apply(target)
+            }
+            _ => {
+                self.pending = Some((target, now));
+                Step::Wait
+            }
+        }
+    }
+}
+
+/// The capsule's place for the widths (dock units) it wants with and without names. `current` is the place it has taken before: a
+/// few px do not move it out of its layout, and it takes a fuller one only with room to spare.
+pub fn place(dock: &Dock, screen: &Screen, full: f32, compact: f32, current: Option<&Slot>) -> Slot {
     let g = dock.left.glass;
     let unit = dock.unit();
     let gap = (GAP * unit).round() as i32;
@@ -219,7 +283,12 @@ pub fn place(dock: &Dock, screen: &Screen, full: f32, compact: f32) -> Slot {
     let left = g.right + gap;
     let room = dock.reach(screen) - gap - left;
     for (w, is_compact) in [(px(full), false), (px(compact), true)] {
-        if w <= room {
+        let spare = match current {
+            Some(c) if c.spot == Spot::Above || (c.spot == Spot::Beside && c.compact && !is_compact) => -(HYSTERESIS * screen.scale).round() as i32,
+            Some(c) if c.spot == Spot::Beside && c.compact == is_compact => JITTER,
+            _ => 0,
+        };
+        if w <= room + spare {
             return Slot { rect: RECT { left, top: g.top, right: left + w, bottom: g.bottom }, compact: is_compact, spot: Spot::Beside, unit };
         }
     }
@@ -264,6 +333,8 @@ pub enum Anchor {
     Dock(Dock),
     /// The Dock is there but not shown.
     Hidden,
+    /// The Dock is in the middle of a change: leave the capsule as it is.
+    Hold,
     /// There is no Dock.
     Free,
 }
@@ -293,8 +364,12 @@ impl Tracker {
             let swapped = self.dock.is_some_and(|old| {
                 old.left.hwnd != d.left.hwnd && d.left.glass.left > old.left.glass.right && fate(old.left.hwnd) != Fate::Gone
             });
-            if swapped && now - *self.swapped.get_or_insert(now) < SWAP {
-                return Anchor::Hidden;
+            if swapped {
+                let since = now - *self.swapped.get_or_insert(now);
+                if since < SWAP {
+                    let moving = since < HOLD && self.dock.is_some_and(|old| fate(old.left.hwnd) == Fate::Elsewhere);
+                    return if moving { Anchor::Hold } else { Anchor::Hidden };
+                }
             }
             self.swapped = None;
             self.dock = Some(d);
@@ -302,11 +377,16 @@ impl Tracker {
         }
         self.swapped = None;
         let Some(old) = self.dock else { return Anchor::Free };
-        if fate(old.left.hwnd) == Fate::Away {
+        let fate = fate(old.left.hwnd);
+        if fate == Fate::Away {
             self.lost = None;
             return Anchor::Hidden;
         }
-        if now - *self.lost.get_or_insert(now) < LOST {
+        let since = now - *self.lost.get_or_insert(now);
+        if fate == Fate::Elsewhere && since < HOLD {
+            return Anchor::Hold;
+        }
+        if since < LOST {
             return Anchor::Hidden;
         }
         self.dock = None;
@@ -362,14 +442,14 @@ pub mod tests {
 
     #[test]
     fn a_wide_gap_takes_the_names_and_the_islands_own_height() {
-        let s = place(&dock(60), &SCREEN, FULL, COMPACT);
+        let s = place(&dock(60), &SCREEN, FULL, COMPACT, None);
         assert_eq!((s.spot, s.compact), (Spot::Beside, false));
         assert_eq!(s.rect, r(85, 1380, 85 + 238, 1440), "8 units right of Start, 190 units wide");
     }
 
     #[test]
     fn a_narrower_gap_takes_the_icons_only() {
-        let s = place(&dock(130), &SCREEN, FULL, COMPACT);
+        let s = place(&dock(130), &SCREEN, FULL, COMPACT, None);
         assert_eq!((s.spot, s.compact), (Spot::Beside, true));
         assert_eq!(s.rect, r(155, 1380, 275, 1440));
     }
@@ -377,7 +457,7 @@ pub mod tests {
     #[test]
     fn without_room_it_stands_above_the_left_island_and_touches_nothing() {
         let d = dock(374);
-        let s = place(&d, &SCREEN, FULL, COMPACT);
+        let s = place(&d, &SCREEN, FULL, COMPACT, None);
         assert_eq!((s.spot, s.compact), (Spot::Above, false));
         assert_eq!(s.rect, r(15, 1310, 253, 1370));
         assert!(s.rect.bottom < d.left.glass.top);
@@ -388,7 +468,7 @@ pub mod tests {
         // 64 px of the window's margin less the 14 every island has: the apps grow 50 px
         assert_eq!(dock(60).reach(&SCREEN), 349);
         for w in 40..380 {
-            let s = place(&dock(w), &SCREEN, FULL, COMPACT);
+            let s = place(&dock(w), &SCREEN, FULL, COMPACT, None);
             if s.spot == Spot::Beside {
                 assert!(s.rect.left == 15 + w + 10 && s.rect.right + 10 <= 349, "left island {w} px wide");
             }
@@ -399,10 +479,10 @@ pub mod tests {
     fn a_merged_dock_has_the_rest_of_the_screen() {
         let d = pick(&measured()[2..], &SCREEN.monitor).unwrap();
         assert!(d.next.is_none());
-        let s = place(&d, &SCREEN, FULL, COMPACT);
+        let s = place(&d, &SCREEN, FULL, COMPACT, None);
         assert_eq!((s.spot, s.rect.left), (Spot::Beside, 399));
         let wide = Dock { left: Island { glass: r(15, 1380, 2540, 1440), ..d.left }, ..d };
-        assert_eq!(place(&wide, &SCREEN, FULL, COMPACT).spot, Spot::Above);
+        assert_eq!(place(&wide, &SCREEN, FULL, COMPACT, None).spot, Spot::Above);
     }
 
     #[test]
@@ -415,7 +495,7 @@ pub mod tests {
             let apps = r(px(400.0), px(1104.0), px(900.0), px(1152.0));
             let d = Dock { left, next: Some(island(2, apps, apps)), at_top: false, backdrop: None };
             assert_eq!(d.unit(), scale);
-            assert_eq!(place(&d, &screen, FULL, COMPACT).rect, r(px(80.0), px(1104.0), px(80.0) + (190.0 * scale).ceil() as i32, px(1152.0)));
+            assert_eq!(place(&d, &screen, FULL, COMPACT, None).rect, r(px(80.0), px(1104.0), px(80.0) + (190.0 * scale).ceil() as i32, px(1152.0)));
             assert!(on_edge(&glass, &screen.monitor, scale));
         }
     }
@@ -427,12 +507,103 @@ pub mod tests {
             (i.glass.top, i.glass.bottom) = (0, 60);
         }
         d.at_top = true;
-        assert_eq!(place(&d, &SCREEN, FULL, COMPACT).rect, r(15, 70, 253, 130));
+        assert_eq!(place(&d, &SCREEN, FULL, COMPACT, None).rect, r(15, 70, 253, 130));
     }
 
     #[test]
     fn without_a_dock_it_stands_in_the_corner_of_the_work_area() {
         assert_eq!(place_free(&SCREEN, FULL).rect, r(15, 1310, 253, 1370));
+    }
+
+    /// The dock with the pinned apps' glass and window starting `by` px farther right.
+    fn apps_moved(w: i32, by: i32) -> Dock {
+        let mut d = dock(w);
+        let next = d.next.as_mut().unwrap();
+        next.glass.left += by;
+        next.window.left += by;
+        d
+    }
+
+    /// The narrowest `apps_moved` at which a fresh placement is `spot` and `compact`.
+    fn threshold(w: i32, spot: Spot, compact: bool) -> i32 {
+        (-300..300)
+            .find(|&by| {
+                let s = place(&apps_moved(w, by), &SCREEN, FULL, COMPACT, None);
+                (s.spot, s.compact) == (spot, compact)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn hovering_around_a_threshold_does_not_flip_the_layout() {
+        let buffer = 30; // 24 logical px at 125 %
+        for (w, fuller, sparer) in [(60, (Spot::Beside, false), (Spot::Beside, true)), (240, (Spot::Beside, true), (Spot::Above, false))] {
+            let edge = threshold(w, fuller.0, fuller.1);
+            let at = |by, current: &Slot| place(&apps_moved(w, by), &SCREEN, FULL, COMPACT, Some(current));
+            let mut s = place(&apps_moved(w, edge), &SCREEN, FULL, COMPACT, None);
+            for by in [edge - 1, edge, edge - JITTER, edge + 2] {
+                s = at(by, &s);
+                assert_eq!((s.spot, s.compact), fuller, "a waver of a few px");
+            }
+            s = at(edge - 20, &s);
+            assert_eq!((s.spot, s.compact), sparer);
+            for by in [edge, edge - 20, edge + 5, edge + buffer - 1] {
+                s = at(by, &s);
+                assert_eq!((s.spot, s.compact), sparer, "no way back without room to spare ({by})");
+            }
+            s = at(edge + buffer, &s);
+            assert_eq!((s.spot, s.compact), fuller);
+        }
+    }
+
+    #[test]
+    fn repeated_and_wavering_frames_change_nothing() {
+        let t0 = Instant::now();
+        let mut settle = Settle::default();
+        let shown = place(&dock(60), &SCREEN, FULL, COMPACT, None);
+        for (i, by) in [0, 0, 1, -1, 3, -3, 0].into_iter().enumerate() {
+            let mut next = shown;
+            next.rect.left += by;
+            next.rect.right += by;
+            assert_eq!(settle.step(Some(&shown), next, t0 + SETTLE * i as u32), Step::Same, "{by}");
+        }
+    }
+
+    #[test]
+    fn an_animation_ends_in_one_change() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut settle = Settle::default();
+        let shown = place(&dock(60), &SCREEN, FULL, COMPACT, None);
+        let to = |w| place(&dock(w), &SCREEN, FULL, COMPACT, None);
+        for (ms, w) in [(0, 70), (33, 90), (66, 130), (99, 110), (132, 130), (165, 140)] {
+            assert_eq!(settle.step(Some(&shown), to(w), at(ms)), Step::Wait, "{ms}");
+        }
+        assert_eq!(settle.step(Some(&shown), to(140), at(364)), Step::Wait);
+        assert_eq!(settle.step(Some(&shown), to(140), at(365)), Step::Apply(to(140)));
+        assert_eq!(settle.step(Some(&shown), to(90), at(400)), Step::Wait);
+        assert_eq!(settle.step(Some(&shown), shown, at(433)), Step::Same, "back where it was");
+        assert_eq!(settle.step(Some(&shown), to(90), at(700)), Step::Wait, "the wait starts anew");
+        assert_eq!(settle.step(None, to(60), at(800)), Step::Wait, "it also appears where the Dock comes to rest");
+    }
+
+    #[test]
+    fn a_moment_between_two_shapes_holds_and_a_hiding_dock_hides_at_once() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut t = Tracker::default();
+        let d = dock(60);
+        t.step(Some(d), |_| Fate::Elsewhere, t0);
+        assert_eq!(t.step(None, |_| Fate::Elsewhere, at(10)), Anchor::Hold, "one frame without the island");
+        assert_eq!(t.step(Some(d), |_| Fate::Elsewhere, at(40)), Anchor::Dock(d));
+        assert_eq!(t.step(None, |_| Fate::Away, at(50)), Anchor::Hidden);
+        t.step(Some(d), |_| Fate::Elsewhere, at(60));
+        assert_eq!(t.step(None, |_| Fate::Elsewhere, at(100)), Anchor::Hold);
+        assert_eq!(t.step(None, |_| Fate::Elsewhere, at(500)), Anchor::Hidden);
+        let apps_only = Dock { left: d.next.unwrap(), next: None, ..d };
+        t.step(Some(d), |_| Fate::Elsewhere, at(600));
+        assert_eq!(t.step(Some(apps_only), |_| Fate::Elsewhere, at(610)), Anchor::Hold);
+        assert_eq!(t.step(Some(apps_only), |_| Fate::Away, at(620)), Anchor::Hidden);
     }
 
     #[test]

@@ -120,14 +120,14 @@ pub fn prefers_compact(app_count: usize, density: PillDensity) -> bool {
 }
 
 /// Places the capsule according to `PillDensity`, available Dock gap, and app count.
-pub fn place_dock(dock: &Dock, screen: &Screen, named_width: f32, app_count: usize, density: PillDensity) -> Slot {
+pub fn place_dock(dock: &Dock, screen: &Screen, named_width: f32, app_count: usize, density: PillDensity, current: Option<&Slot>) -> Slot {
     let cw = compact_width(app_count);
     if prefers_compact(app_count, density) {
-        let mut slot = dock::place(dock, screen, cw, cw);
+        let mut slot = dock::place(dock, screen, cw, cw, current);
         slot.compact = true;
         slot
     } else {
-        dock::place(dock, screen, named_width, cw)
+        dock::place(dock, screen, named_width, cw, current)
     }
 }
 
@@ -242,27 +242,27 @@ mod tests {
         let packed = dock(374);
 
         // Auto with 2 apps in wide gap -> names shown
-        let s = place_dock(&wide, &SCREEN, 190.0, 2, PillDensity::Auto);
+        let s = place_dock(&wide, &SCREEN, 190.0, 2, PillDensity::Auto, None);
         assert_eq!((s.spot, s.compact), (Spot::Beside, false));
 
         // Auto with 2 apps in narrow gap -> icons only
-        let s = place_dock(&narrow, &SCREEN, 190.0, 2, PillDensity::Auto);
+        let s = place_dock(&narrow, &SCREEN, 190.0, 2, PillDensity::Auto, None);
         assert_eq!((s.spot, s.compact), (Spot::Beside, true));
 
         // Auto with 3+ apps even in wide gap -> icons only!
-        let s = place_dock(&wide, &SCREEN, 260.0, 3, PillDensity::Auto);
+        let s = place_dock(&wide, &SCREEN, 260.0, 3, PillDensity::Auto, None);
         assert_eq!((s.spot, s.compact), (Spot::Beside, true));
 
         // IconsAndNames with 3 apps in wide gap -> tries names first, falls back to icons only if too wide
-        let s = place_dock(&wide, &SCREEN, 180.0, 3, PillDensity::IconsAndNames);
+        let s = place_dock(&wide, &SCREEN, 180.0, 3, PillDensity::IconsAndNames, None);
         assert_eq!((s.spot, s.compact), (Spot::Beside, false));
-        let s = place_dock(&wide, &SCREEN, 320.0, 3, PillDensity::IconsAndNames);
+        let s = place_dock(&wide, &SCREEN, 320.0, 3, PillDensity::IconsAndNames, None);
         assert_eq!((s.spot, s.compact), (Spot::Beside, true));
 
         // IconsOnly always compact, even above left island or without Dock
-        let s = place_dock(&wide, &SCREEN, 190.0, 2, PillDensity::IconsOnly);
+        let s = place_dock(&wide, &SCREEN, 190.0, 2, PillDensity::IconsOnly, None);
         assert_eq!((s.spot, s.compact), (Spot::Beside, true));
-        let s = place_dock(&packed, &SCREEN, 190.0, 2, PillDensity::IconsOnly);
+        let s = place_dock(&packed, &SCREEN, 190.0, 2, PillDensity::IconsOnly, None);
         assert_eq!((s.spot, s.compact), (Spot::Above, true));
         let s = place_free(&SCREEN, 190.0, 2, PillDensity::IconsOnly);
         assert_eq!((s.spot, s.compact), (Spot::Free, true));

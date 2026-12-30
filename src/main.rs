@@ -43,7 +43,7 @@ use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use capsule::Buttons;
 use config::{AppConfig, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH};
-use dock::{Anchor, Dock, Screen, Slot, Spot, Tracker, height, width};
+use dock::{Anchor, Dock, Screen, Settle, Slot, Spot, Step, Tracker, height, width};
 use glass::{Canvas, Fonts, Glass};
 use look::{Look, Reader, Stamp};
 use popup::{Change, Content, HeaderTabs, Hold, Motion, Part, ResizeEdge, State, View, Whose};
@@ -217,6 +217,11 @@ struct App {
     tracker: Tracker,
     hook: Option<(u32, HWINEVENTHOOK)>,
     slot: Option<Slot>,
+    /// The last place taken, also after hiding: what the next one is compared with.
+    placed: Option<Slot>,
+    settle: Settle,
+    /// The capsule's own contents have changed: place it anew at once.
+    reflow: bool,
     shown: bool,
     pointer: bool,
     hover: Option<usize>,
@@ -339,6 +344,9 @@ fn main() -> Result<()> {
                 tracker: Tracker::default(),
                 hook: None,
                 slot: None,
+                placed: None,
+                settle: Settle::default(),
+                reflow: false,
                 shown: false,
                 pointer: false,
                 hover: None,
@@ -433,32 +441,46 @@ impl App {
         let full = self.named.width();
         let count = self.config.apps.len();
         let density = self.config.pill_density;
-        let slot = match &anchor {
-            Anchor::Dock(d) => Some(capsule::place_dock(d, &screen, full, count, density)),
+        let current = self.placed.filter(|_| !self.reflow);
+        let target = match &anchor {
+            Anchor::Dock(d) => Some(capsule::place_dock(d, &screen, full, count, density, current.as_ref())),
             Anchor::Free if !fullscreen(&screen) => Some(capsule::place_free(&screen, full, count, density)),
+            Anchor::Hold => return self.follow_again(true),
             _ => None,
         };
-        let Some(slot) = slot else {
+        let Some(target) = target else {
+            self.settle.clear();
+            self.follow_again(false);
             if !self.pointer && !self.state.open && self.motion.done() {
                 self.hide_capsule();
             }
             return;
         };
-        let moved = self.slot.is_some_and(|old| old.rect != slot.rect);
+        let step = if std::mem::take(&mut self.reflow) { Step::Apply(target) } else { self.settle.step(self.slot.as_ref(), target, Instant::now()) };
+        let slot = match step {
+            Step::Apply(slot) => slot,
+            Step::Same => self.slot.unwrap_or(target),
+            Step::Wait => return self.follow_again(true),
+        };
+        self.follow_again(false);
         let backdrop = match &anchor {
             Anchor::Dock(d) if d.shares_background(&slot.rect) => d.backdrop.map(|b| b.0),
             _ => None,
         };
         self.show_capsule(slot, backdrop);
+        if self.state.open && !self.resizing {
+            self.place_popup();
+        }
+    }
+
+    /// Looks at the Dock again shortly, while a change is under way.
+    fn follow_again(&self, on: bool) {
         unsafe {
-            if moved {
+            if on {
                 SetTimer(Some(self.capsule.hwnd), FOLLOW, 33, None);
             } else {
                 let _ = KillTimer(Some(self.capsule.hwnd), FOLLOW);
             }
-        }
-        if self.state.open && !self.resizing {
-            self.place_popup();
         }
     }
 
@@ -489,12 +511,16 @@ impl App {
 
     fn show_capsule(&mut self, slot: Slot, backdrop: Option<isize>) {
         let old = self.slot.replace(slot);
+        self.placed = Some(slot);
         let r = slot.rect;
         let sized = old.is_none_or(|o| (width(&o.rect), height(&o.rect), o.compact) != (width(&r), height(&r), slot.compact));
         unsafe {
             if self.capsule.rect != r || !self.shown {
+                // (a move alone leaves the size and the order be)
+                let moved_only = self.shown && (width(&self.capsule.rect), height(&self.capsule.rect)) == (width(&r), height(&r));
+                let flags = if moved_only { SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE } else { SWP_NOACTIVATE };
                 self.capsule.rect = r;
-                let _ = SetWindowPos(self.capsule.hwnd, Some(HWND_TOPMOST), r.left, r.top, width(&r), height(&r), SWP_NOACTIVATE);
+                let _ = SetWindowPos(self.capsule.hwnd, Some(HWND_TOPMOST), r.left, r.top, width(&r), height(&r), flags);
             } else if backdrop.is_some_and(|b| is_above(HWND(b as _), self.capsule.hwnd)) {
                 let _ = SetWindowPos(self.capsule.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
@@ -583,7 +609,7 @@ impl App {
         let stamp = look::stamp();
         if stamp != self.stamp {
             self.stamp = stamp;
-            self.read_look();
+            self.read_look(false);
         }
         if self.look.adaptive
             && self.shown
@@ -607,16 +633,28 @@ impl App {
         }
     }
 
-    fn read_look(&mut self) {
-        self.look = self.reader.read(self.stamp);
-        self.light = !self.look.dark;
+    /// A file written again with the same contents changes nothing, unless `anew` asks for it.
+    fn read_look(&mut self, anew: bool) {
+        let look = self.reader.read(self.stamp);
+        if look == self.look && !anew {
+            return;
+        }
+        // (with adaptive tone, the tone is what is behind the glass, not the theme)
+        if anew || !look.adaptive || look.dark != self.look.dark {
+            self.light = !look.dark;
+        }
+        self.look = look;
         self.no_glass = false;
+        self.reflow = true;
         self.rebuild_layout_metrics();
         self.repaint_all();
     }
 
     fn repaint_all(&mut self) {
         self.capsule.painted = None;
+        if self.shown {
+            self.cut_capsule();
+        }
         if self.state.open {
             self.cut_popup();
             self.paint_popup();
@@ -672,8 +710,11 @@ impl App {
 
     fn on_title_update(&mut self, app_id: &str, title: &str) {
         let vis = self.is_app_visible(app_id);
+        let badges = self.current_badges();
         self.unread.on_title(app_id, title, vis);
-        self.paint_capsule();
+        if badges != self.current_badges() {
+            self.paint_capsule();
+        }
         if self.state.open {
             self.paint_popup();
         }
@@ -681,8 +722,11 @@ impl App {
 
     fn on_notify_activity(&mut self, app_id: &str) {
         let vis = self.is_app_visible(app_id);
+        let badges = self.current_badges();
         self.unread.on_notification(app_id, vis);
-        self.paint_capsule();
+        if badges != self.current_badges() {
+            self.paint_capsule();
+        }
         if self.state.open {
             self.paint_popup();
         }
@@ -937,7 +981,7 @@ impl App {
                 self.push_settings_state(None);
             }
             View::Settings => {
-                self.read_look();
+                self.read_look(true);
                 self.push_settings_state(None);
             }
         }
@@ -1237,6 +1281,7 @@ impl App {
             }
             self.rebuild_layout_metrics();
             self.capsule.painted = None;
+            self.reflow = true;
             self.follow();
             if self.state.open {
                 self.place_popup();
@@ -1483,7 +1528,7 @@ impl App {
             let count = self.config.apps.len();
             let density = self.config.pill_density;
             let slot = match self.tracker.dock() {
-                Some(d) => capsule::place_dock(d, &self.screen, full, count, density),
+                Some(d) => capsule::place_dock(d, &self.screen, full, count, density, self.placed.as_ref()),
                 None => capsule::place_free(&self.screen, full, count, density),
             };
             self.show_capsule(slot, None);
@@ -1520,7 +1565,8 @@ impl App {
                 self.capsule.forget_canvas();
                 self.popup.forget_canvas();
                 self.stamp = look::stamp();
-                self.read_look();
+                self.placed = None;
+                self.read_look(true);
                 self.follow();
                 return;
             }
@@ -1893,6 +1939,8 @@ unsafe extern "system" fn capsule_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         WM_RBUTTONUP => menu(hwnd),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        // (the picture is DirectComposition's: there is no background to erase)
+        WM_ERASEBKGND => return LRESULT(1),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => post(WM_DOCK, 0, 0),
         WM_DESTROY => {
             with(|a| {
@@ -2106,7 +2154,7 @@ fn diagnose() -> String {
             let need = |w: f32| (w * d.unit()).ceil();
             line("gap", format!("{} px between the islands, {} px usable (pinned apps need room to grow)", edge - d.left.glass.right, (d.reach(&screen) - d.left.glass.right - 2 * gap).max(0)));
             line("capsule needs", format!("{} px with names, {} px with icons only", need(full), need(compact)));
-            capsule::place_dock(d, &screen, full, cfg.apps.len(), cfg.pill_density)
+            capsule::place_dock(d, &screen, full, cfg.apps.len(), cfg.pill_density, None)
         }
         None => {
             line("Dock", "not found".into());
