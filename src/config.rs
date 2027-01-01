@@ -282,6 +282,19 @@ impl AppConfig {
         self
     }
 
+    /// Adds the hosts a built-in preset has gained since its app was saved, so an upgrade fixes the tabs people already
+    /// have. Nothing of theirs is removed or changed.
+    fn merge_preset_hosts(&mut self) {
+        for app in &mut self.apps {
+            let Some(preset) = presets::CATALOG.iter().find(|p| p.id == app.id) else { continue };
+            for host in preset.in_app_hosts {
+                if !app.in_app_hosts.iter().any(|have| have == host) {
+                    app.in_app_hosts.push((*host).to_string());
+                }
+            }
+        }
+    }
+
     pub fn app(&self, id: &str) -> Option<&AppEntry> {
         self.apps.iter().find(|a| a.id == id)
     }
@@ -424,7 +437,11 @@ impl AppConfig {
             return Self::default();
         };
         match serde_json::from_str::<AppConfig>(&text) {
-            Ok(cfg) => cfg.sanitized(),
+            Ok(cfg) => {
+                let mut cfg = cfg.sanitized();
+                cfg.merge_preset_hosts();
+                cfg
+            }
             Err(_) => Self::default(),
         }
     }
@@ -492,7 +509,7 @@ mod tests {
             ..AppConfig::default()
         };
         cfg.add_app(AppDraft {
-            id: Some("gmail".into()),
+            id: Some("my-mail".into()),
             name: "Gmail".into(),
             url: "https://mail.google.com/".into(),
             icon: "mail".into(),
@@ -520,6 +537,28 @@ mod tests {
         std::fs::write(&corrupt, "{ not valid json !!!").unwrap();
         assert_eq!(AppConfig::load_from(&corrupt), AppConfig::default());
         let _ = std::fs::remove_dir_all(corrupt.parent().unwrap());
+    }
+
+    #[test]
+    fn an_older_saved_preset_gains_new_hosts_and_keeps_the_users_own_settings() {
+        let path = temp_config_path("heal");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = r#"{"apps":[
+            {"id":"outlook","name":"Work mail","url":"https://outlook.office.com/mail/","width":1000,
+             "in_app_hosts":["outlook.office.com","login.microsoftonline.com","extra.example.com"]},
+            {"id":"mine","name":"Mine","url":"https://app.example.com/","in_app_hosts":[]}
+        ]}"#;
+        std::fs::write(&path, old).unwrap();
+        let cfg = AppConfig::load_from(&path);
+        let outlook = cfg.app("outlook").unwrap();
+        for host in ["outlook.cloud.microsoft", "*.cloud.microsoft", "extra.example.com"] {
+            assert!(outlook.in_app_hosts.iter().any(|h| h == host), "{host}");
+        }
+        assert_eq!(outlook.in_app_hosts.iter().filter(|h| *h == "outlook.office.com").count(), 1);
+        assert_eq!((outlook.name.as_str(), outlook.width), ("Work mail", Some(1000)));
+        assert_eq!(presets::route_app(outlook, "https://outlook.cloud.microsoft/mail/"), site::Route::Inside);
+        assert!(cfg.app("mine").unwrap().in_app_hosts.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

@@ -27,6 +27,20 @@ pub enum Route {
     Block,
 }
 
+/// A top-level navigation inside an app's web view, after its first document.
+#[derive(Clone, Copy, Debug)]
+pub struct Navigation<'a> {
+    pub url: &'a str,
+    /// The address of the document that is being left.
+    pub from: &'a str,
+    /// A server sent the view here (an HTTP redirect).
+    pub redirected: bool,
+    /// A click or key press started it. Sign-in pages that move on by themselves are not.
+    pub user_initiated: bool,
+    /// A page has already loaded successfully in this view.
+    pub loaded: bool,
+}
+
 /// The host of a web address, lower case, and whether it is `https`. `None` for anything that is not a web address.
 pub fn host(url: &str) -> Option<(String, bool)> {
     let (scheme, rest) = url.split_once(':')?;

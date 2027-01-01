@@ -12,7 +12,7 @@ use webview2_com::{
     PermissionRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
-use crate::site;
+use crate::site::{self, Navigation};
 use windows::core::{Error, HSTRING, Interface, PWSTR, Result};
 
 pub struct Host {
@@ -52,6 +52,8 @@ fn gave_up(arrived: bool, ok: bool, cancelled: bool, turned_away: bool) -> bool 
 
 /// A yes or no about an address.
 pub type Links = Box<dyn Fn(&str) -> bool>;
+/// Whether the view may follow a navigation.
+pub type Leaves = Box<dyn Fn(&Navigation) -> bool>;
 /// What the page at an address gets when it asks for a permission.
 pub type Grants = Box<dyn Fn(&str, COREWEBVIEW2_PERMISSION_KIND) -> COREWEBVIEW2_PERMISSION_STATE>;
 
@@ -61,10 +63,8 @@ pub struct Events {
     pub message: Box<dyn Fn(String)>,
     /// The browser has gone away.
     pub lost: Box<dyn Fn()>,
-    /// Whether an address is the view's own, without doing anything about it.
-    pub own: Option<Links>,
     /// Whether it may go to an address after its first document. Without it, it never leaves that.
-    pub leave: Option<Links>,
+    pub leave: Option<Leaves>,
     /// A link that asks for a window of its own: no window opens. Whether the view goes there itself instead.
     pub window: Option<Links>,
     /// The document's title has changed.
@@ -79,7 +79,7 @@ pub struct Events {
 
 impl Events {
     pub fn new(message: Box<dyn Fn(String)>, lost: Box<dyn Fn()>) -> Events {
-        Events { message, lost, own: None, leave: None, window: None, title: None, allow: None, notify: None, failed: None }
+        Events { message, lost, leave: None, window: None, title: None, allow: None, notify: None, failed: None }
     }
 }
 
@@ -145,7 +145,7 @@ impl Host {
             saving.SetIsPasswordAutosaveEnabled(false)?;
 
             let mut token = 0;
-            let Events { message, lost, own, leave, window, title, allow, notify, failed } = events;
+            let Events { message, lost, leave, window, title, allow, notify, failed } = events;
             view.add_WebMessageReceived(
                 &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
@@ -155,23 +155,28 @@ impl Host {
                 })),
                 &mut token,
             )?;
-            // The first address always loads; after it, only where `leave` lets it go. Until a page has arrived nothing is the
-            // user's doing, so a redirect that may not stay is dropped without asking `leave`, which opens the browser.
+            // The first address always loads; after it, only where `leave` lets it go.
             let started = Cell::new(false);
             let arrived = Rc::new(Cell::new(false));
             let turned_away = Rc::new(Cell::new(false));
             let (there, away) = (arrived.clone(), turned_away.clone());
             view.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                     if started.replace(true)
                         && let Some(args) = args
                     {
                         let uri = text(|p| args.Uri(p))?;
-                        let stays = match &leave {
-                            Some(leave) if there.get() || own.as_ref().is_some_and(|own| own(&uri)) => leave(&uri),
-                            _ => false,
+                        let from = match sender {
+                            Some(view) => text(|p| view.Source(p))?,
+                            None => String::new(),
                         };
-                        site::log(|| format!("navigate {} {}", site::bare(&uri), if stays { "stays" } else { "cancelled" }));
+                        let (mut redirected, mut user_initiated) = Default::default();
+                        args.IsRedirected(&mut redirected)?;
+                        args.IsUserInitiated(&mut user_initiated)?;
+                        let (redirected, user_initiated) = (redirected.as_bool(), user_initiated.as_bool());
+                        let nav = Navigation { url: &uri, from: &from, redirected, user_initiated, loaded: there.get() };
+                        let stays = leave.as_ref().is_some_and(|leave| leave(&nav));
+                        site::log(|| format!("navigate {} redirected={redirected} user={user_initiated} {}", site::bare(&uri), if stays { "stays" } else { "cancelled" }));
                         if !stays {
                             away.set(true);
                             args.SetCancel(true)?;
@@ -196,7 +201,11 @@ impl Host {
                         {
                             failed();
                         }
-                        arrived.set(arrived.get() || ok.as_bool());
+                        // (our own note covers a first page that fails; after it, the browser's error page, which has a retry
+                        // button, beats a blank panel)
+                        if ok.as_bool() && !arrived.replace(true) {
+                            view.Settings()?.SetIsBuiltInErrorPageEnabled(true)?;
+                        }
                     }
                     Ok(())
                 })),

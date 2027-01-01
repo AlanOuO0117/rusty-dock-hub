@@ -5,7 +5,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 
 use crate::calendar;
 use crate::config::AppEntry;
-use crate::site::{self, Route};
+use crate::site::{self, Navigation, Route};
 use crate::whatsapp;
 
 #[derive(Clone, Debug, Serialize)]
@@ -47,16 +47,28 @@ const GMAIL_HOSTS: &[&str] = &[
 ];
 
 const OUTLOOK_HOSTS: &[&str] = &[
+    // The mailbox (`outlook.office.com` now redirects to `outlook.cloud.microsoft`).
+    "outlook.cloud.microsoft",
+    "*.cloud.microsoft",
     "outlook.office.com",
     "outlook.office365.com",
+    "*.office365.com",
     "outlook.live.com",
+    "*.live.com",
+    "*.office.com",
+    // Microsoft sign-in. An organisation's own sign-in pages need no entry: see `navigate_app`.
     "login.microsoftonline.com",
+    "*.microsoftonline.com",
     "login.live.com",
     "account.live.com",
     "login.microsoft.com",
+    "*.microsoft.com",
     "sts.windows.net",
-    "*.office.com",
-    "*.live.com",
+    "*.msauth.net",
+    "*.msftauth.net",
+    "*.msftidentity.com",
+    "*.duosecurity.com",
+    "*.okta.com",
 ];
 
 const DISCORD_HOSTS: &[&str] = &["discord.com", "*.discord.com"];
@@ -64,6 +76,8 @@ const DISCORD_HOSTS: &[&str] = &["discord.com", "*.discord.com"];
 const NOTION_HOSTS: &[&str] = &[
     "notion.so",
     "*.notion.so",
+    "notion.com",
+    "*.notion.com",
     "accounts.google.com",
     "consent.google.com",
     "appleid.apple.com",
@@ -79,11 +93,14 @@ const CHATGPT_HOSTS: &[&str] = &[
     "consent.google.com",
     "appleid.apple.com",
     "login.microsoftonline.com",
+    "login.live.com",
 ];
 
 const CLAUDE_HOSTS: &[&str] = &[
     "claude.ai",
     "*.claude.ai",
+    "*.anthropic.com",
+    "appleid.apple.com",
     "accounts.google.com",
     "consent.google.com",
 ];
@@ -110,9 +127,40 @@ const SPOTIFY_HOSTS: &[&str] = &[
     "open.spotify.com",
     "accounts.spotify.com",
     "login.spotify.com",
+    "challenge.spotify.com",
     "accounts.google.com",
     "appleid.apple.com",
 ];
+
+/// Hosts that only sign people in. A page on one is part of a sign-in, and is never the app itself.
+const IDENTITY_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "accounts.youtube.com",
+    "login.microsoftonline.com",
+    "login.microsoft.com",
+    "login.live.com",
+    "account.live.com",
+    "sts.windows.net",
+    "appleid.apple.com",
+    "auth.openai.com",
+    "auth0.openai.com",
+    "accounts.spotify.com",
+];
+
+/// Patterns that stay in the panel but do not make a page the app's own (no summoning, no permissions).
+const SUPPORT_PATTERNS: &[&str] = &[
+    "*.microsoftonline.com",
+    "*.microsoft.com",
+    "*.msauth.net",
+    "*.msftauth.net",
+    "*.msftidentity.com",
+    "*.duosecurity.com",
+    "*.okta.com",
+];
+
+fn is_identity_host(host: &str) -> bool {
+    IDENTITY_HOSTS.iter().any(|pat| host_matches(host, pat))
+}
 
 const WHATSAPP_HOSTS: &[&str] = &["web.whatsapp.com", "whatsapp.com"];
 
@@ -275,6 +323,30 @@ pub fn route_app(app: &AppEntry, url: &str) -> Route {
     }
 }
 
+/// Routing for a top-level navigation in the app's own web view (same tab, not a new window).
+///
+/// Signing in wanders through hosts nobody can list in advance (an organisation's own SAML or ADFS server, a
+/// second-factor service), so only one thing leaves for the browser: a link the user has clicked on a loaded page of
+/// the app itself. Redirects, pages that move on by themselves, and anything done on a sign-in page stay.
+pub fn navigate_app(app: &AppEntry, nav: &Navigation) -> Route {
+    if nav.url == "about:blank" {
+        return Route::Inside;
+    }
+    let listed = route_app(app, nav.url);
+    if listed != Route::Browser {
+        return listed;
+    }
+    let require_https = site::host(&app.url).is_none_or(|(_, secure)| secure);
+    let secure = site::host(nav.url).is_some_and(|(_, secure)| secure);
+    let by_itself = nav.redirected || !nav.user_initiated;
+    if require_https && !secure {
+        // Never followed inside an https app; only a click is worth handing to the browser.
+        return if by_itself { Route::Block } else { Route::Browser };
+    }
+    let signing_in = site::host(nav.from).is_some_and(|(host, _)| is_identity_host(&host)) || route_app(app, nav.from) != Route::Inside;
+    if by_itself || !nav.loaded || signing_in { Route::Inside } else { Route::Browser }
+}
+
 /// Routing for links that request a new window (`window.open` / `target="_blank"`).
 pub fn new_window_app(app: &AppEntry, url: &str) -> Route {
     if primary_host(app).as_deref() == Some("web.whatsapp.com") {
@@ -283,7 +355,11 @@ pub fn new_window_app(app: &AppEntry, url: &str) -> Route {
             other => other,
         };
     }
-    route_app(app, url)
+    match route_app(app, url) {
+        // A sign-in window, even for an app that does not list its provider.
+        Route::Browser if site::host(url).is_some_and(|(host, secure)| secure && is_identity_host(&host)) => Route::Inside,
+        other => other,
+    }
 }
 
 /// Whether `url` belongs to the app itself (not a generic auth host), used to summon the panel
@@ -305,8 +381,12 @@ pub fn is_app_url(app: &AppEntry, url: &str) -> bool {
         return true;
     }
     // Non-auth in-app hosts (like outlook.live.com or *.discord.com) also count as app URLs.
+    if is_identity_host(&host) {
+        return false;
+    }
     app.in_app_hosts.iter().any(|pat| {
         !GOOGLE_AUTH_HOSTS.contains(&pat.as_str())
+            && !SUPPORT_PATTERNS.contains(&pat.as_str())
             && !pat.starts_with("login.")
             && !pat.starts_with("auth")
             && !pat.starts_with("account.")
@@ -398,6 +478,58 @@ mod tests {
         assert_eq!(route_app(&custom, "https://other.example.com/"), Route::Browser);
         assert_eq!(route_app(&custom, "http://app.example.com/"), Route::Browser);
         assert_eq!(route_app(&custom, "file:///C:/Windows/win.ini"), Route::Block);
+    }
+
+    #[test]
+    fn outlook_keeps_the_new_mailbox_and_sign_in_inside() {
+        let outlook = by_id("outlook").unwrap();
+        for inside in [
+            "https://outlook.cloud.microsoft/mail/",
+            "https://outlook.office.com/mail/",
+            "https://login.microsoftonline.com/common/oauth2/authorize",
+            "https://sts.windows.net/tenant/",
+            "https://aadcdn.msftauth.net/x",
+            "https://logincdn.msauth.net/x",
+        ] {
+            assert_eq!(route_app(&outlook, inside), Route::Inside, "{inside}");
+            assert_eq!(new_window_app(&outlook, inside), Route::Inside, "{inside}");
+        }
+        for out in ["https://example.com/", "https://zoom.us/j/1", "https://github.com/", "https://meet.google.com/abc"] {
+            assert_eq!(new_window_app(&outlook, out), Route::Browser, "{out}");
+        }
+        assert!(is_app_url(&outlook, "https://outlook.cloud.microsoft/mail/"));
+        for support in ["https://login.microsoftonline.com/", "https://login.live.com/", "https://aadcdn.msftauth.net/"] {
+            assert!(!is_app_url(&outlook, support), "{support}");
+        }
+    }
+
+    #[test]
+    fn redirects_and_single_sign_on_stay_and_only_clicked_links_leave() {
+        let outlook = by_id("outlook").unwrap();
+        let mail = "https://outlook.cloud.microsoft/mail/";
+        let sso = "https://sso.example.org/adfs/ls/";
+        let go = |url, from, redirected, user_initiated, loaded| navigate_app(&outlook, &Navigation { url, from, redirected, user_initiated, loaded });
+
+        // A server redirect, and a page that moves on by itself (SAML form post, script, meta refresh).
+        assert_eq!(go(sso, "https://login.microsoftonline.com/x", true, false, true), Route::Inside);
+        assert_eq!(go(sso, mail, true, true, true), Route::Inside);
+        assert_eq!(go(sso, mail, false, false, true), Route::Inside);
+        // Buttons pressed on the identity provider's page and on the organisation's own.
+        assert_eq!(go(sso, "https://login.microsoftonline.com/x", false, true, true), Route::Inside);
+        assert_eq!(go("https://sso.example.org/adfs/ls/login", sso, false, true, true), Route::Inside);
+        assert_eq!(go("https://mfa.example.net/push", sso, false, true, true), Route::Inside);
+        // The first load is never turned away.
+        assert_eq!(go(sso, "about:blank", false, true, false), Route::Inside);
+        // A link clicked in the loaded mailbox.
+        assert_eq!(go("https://example.com/doc", mail, false, true, true), Route::Browser);
+        assert_eq!(go("https://zoom.us/j/1", mail, false, true, true), Route::Browser);
+
+        assert_eq!(go("about:blank", mail, false, false, true), Route::Inside);
+        for bad in ["javascript:alert(1)", "file:///C:/x", "vbscript:x", "data:text/html,hi"] {
+            assert_eq!(go(bad, sso, true, false, false), Route::Block, "{bad}");
+        }
+        assert_eq!(go("http://example.com/", mail, true, false, true), Route::Block);
+        assert_eq!(go("http://example.com/", mail, false, true, true), Route::Browser);
     }
 
     #[test]

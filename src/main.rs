@@ -831,13 +831,11 @@ impl App {
             Box::new(move |m| enqueue(&FROM_PAGES, (msg_id.clone(), m), WM_MAIL)),
             Box::new(lost_cb.clone()),
         );
-        let own_app = app.clone();
-        events.own = Some(Box::new(move |url| presets::route_app(&own_app, url) == Route::Inside));
         let leave_app = app.clone();
-        events.leave = Some(Box::new(move |url| {
-            let to = presets::route_app(&leave_app, url);
+        events.leave = Some(Box::new(move |nav| {
+            let to = presets::navigate_app(&leave_app, nav);
             if to == Route::Browser {
-                site::open_in_browser(url);
+                site::open_in_browser(nav.url);
             }
             to == Route::Inside
         }));
